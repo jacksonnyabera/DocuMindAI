@@ -154,3 +154,169 @@ def test_upload_rejects_file_over_size_limit(api_context):
     )
 
     assert saved_files == []
+
+# Document library API tests
+
+from app.models.document import Document
+from app.models.document_job import DocumentJob
+
+
+def _create_test_document(db, organization_id, user_id, filename):
+    document = Document(
+        organization_id=organization_id,
+        uploaded_by=user_id,
+        filename=filename,
+        file_type="application/pdf",
+        storage_path=f"/private/test/{uuid.uuid4()}.pdf",
+        status="pending",
+        total_pages=0,
+        total_chunks=0,
+    )
+    db.add(document)
+    db.flush()
+
+    job = DocumentJob(
+        organization_id=organization_id,
+        document_id=document.id,
+        status="pending",
+        attempts=0,
+        max_attempts=3,
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(document)
+
+    return document
+
+
+def test_list_documents_returns_only_current_organization(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    own_document = _create_test_document(
+        db, user.organization_id, user.id, "my-policy.pdf"
+    )
+
+    other_organization = Organization(name="Another Test Company")
+    db.add(other_organization)
+    db.flush()
+
+    other_user = User(
+        organization_id=other_organization.id,
+        email=f"{uuid.uuid4()}@example.com",
+        full_name="Other Organization User",
+        password_hash="test-password-hash",
+        role="member",
+    )
+    db.add(other_user)
+    db.flush()
+
+    _create_test_document(
+        db,
+        other_organization.id,
+        other_user.id,
+        "private-document.pdf",
+    )
+
+    response = api_context["client"].get("/documents")
+
+    assert response.status_code == 200
+    results = response.json()
+
+    assert len(results) == 1
+    assert results[0]["id"] == str(own_document.id)
+    assert results[0]["filename"] == "my-policy.pdf"
+    assert results[0]["job_status"] == "pending"
+    assert "storage_path" not in results[0]
+    assert "last_error" not in results[0]
+
+
+def test_get_document_returns_document_for_current_organization(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    document = _create_test_document(
+        db, user.organization_id, user.id, "employee-handbook.pdf"
+    )
+
+    response = api_context["client"].get(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+
+    assert result["id"] == str(document.id)
+    assert result["filename"] == "employee-handbook.pdf"
+    assert result["job_status"] == "pending"
+    assert result["job_attempts"] == 0
+    assert result["job_max_attempts"] == 3
+
+
+def test_get_document_hides_other_organization_document(api_context):
+    db = api_context["db"]
+
+    other_organization = Organization(name="Private Organization")
+    db.add(other_organization)
+    db.flush()
+
+    other_user = User(
+        organization_id=other_organization.id,
+        email=f"{uuid.uuid4()}@example.com",
+        full_name="Private User",
+        password_hash="test-password-hash",
+        role="member",
+    )
+    db.add(other_user)
+    db.flush()
+
+    document = _create_test_document(
+        db,
+        other_organization.id,
+        other_user.id,
+        "private.pdf",
+    )
+
+    response = api_context["client"].get(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found."
+
+
+def test_get_document_returns_404_for_unknown_document(api_context):
+    unknown_id = uuid.uuid4()
+
+    response = api_context["client"].get(
+        f"/documents/{unknown_id}"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found."
+
+
+def test_list_documents_supports_pagination(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    for index in range(3):
+        _create_test_document(
+            db,
+            user.organization_id,
+            user.id,
+            f"policy-{index}.pdf",
+        )
+
+    response = api_context["client"].get(
+        "/documents?limit=2&offset=1"
+    )
+
+    assert response.status_code == 200
+    assert len(response.json()) == 2
+
+
+def test_list_documents_rejects_invalid_pagination(api_context):
+    response = api_context["client"].get("/documents?limit=101")
+
+    assert response.status_code == 422

@@ -1,10 +1,26 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DocuMindAI — Intelligent Document Workspace",
+  title: {
+    default: "DocuMindAI — Your Firm's AI Workspace",
+    template: "%s · DocuMindAI",
+  },
   description:
-    "Search, understand, and chat with your documents using AI.",
+    "Ask questions, explore documents and find trusted answers across your firm's knowledge.",
+  applicationName: "DocuMindAI",
+  formatDetection: {
+    email: false,
+    address: false,
+    telephone: false,
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#ffffff",
 };
 
 export default function RootLayout({
@@ -14,7 +30,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body>{children}</body>
+      <body className="antialiased">{children}</body>
     </html>
   );
 }

@@ -6,6 +6,7 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
     UploadFile,
     status,
 )
@@ -18,6 +19,7 @@ from app.embeddings.provider import get_embedding_provider
 from app.models.document import Document
 from app.models.document_job import DocumentJob
 from app.models.user import User
+from app.schemas.document import DocumentResponse
 from app.services.ingestion_service import ingest_document
 
 
@@ -42,6 +44,89 @@ def safe_filename(filename: str | None) -> str:
         )
 
     return name[:255]
+
+
+def _document_response(document: Document, job: DocumentJob | None):
+    """Build a response without exposing internal storage or worker errors."""
+
+    return {
+        "id": document.id,
+        "filename": document.filename,
+        "file_type": document.file_type,
+        "status": document.status,
+        "total_pages": document.total_pages,
+        "total_chunks": document.total_chunks,
+        "created_at": document.created_at,
+        "updated_at": document.updated_at,
+        "job_status": job.status if job else None,
+        "job_attempts": job.attempts if job else None,
+        "job_max_attempts": job.max_attempts if job else None,
+        "processing_duration_ms": (
+            job.processing_duration_ms if job else None
+        ),
+        "job_finished_at": job.finished_at if job else None,
+    }
+
+
+@router.get("", response_model=list[DocumentResponse])
+def list_documents(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """List documents belonging only to the authenticated user's organization."""
+
+    rows = (
+        db.query(Document, DocumentJob)
+        .outerjoin(
+            DocumentJob,
+            (DocumentJob.document_id == Document.id)
+            & (DocumentJob.organization_id == Document.organization_id),
+        )
+        .filter(Document.organization_id == current_user.organization_id)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return [
+        _document_response(document, job)
+        for document, job in rows
+    ]
+
+
+@router.get("/{document_id}", response_model=DocumentResponse)
+def get_document(
+    document_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Retrieve one document, scoped to the authenticated organization."""
+
+    row = (
+        db.query(Document, DocumentJob)
+        .outerjoin(
+            DocumentJob,
+            (DocumentJob.document_id == Document.id)
+            & (DocumentJob.organization_id == Document.organization_id),
+        )
+        .filter(
+            Document.id == document_id,
+            Document.organization_id == current_user.organization_id,
+        )
+        .first()
+    )
+
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    document, job = row
+    return _document_response(document, job)
 
 
 @router.post(
@@ -129,8 +214,6 @@ def upload_document(
             max_attempts=3,
         )
 
-        # Both records are committed together. The API cannot create a
-        # document without its corresponding persistent processing job.
         db.add(document)
         db.add(job)
         db.commit()
