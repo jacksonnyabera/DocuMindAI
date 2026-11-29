@@ -4,13 +4,14 @@ from pydantic import SecretStr
 from app.core.config import Settings
 
 
-def test_gemini_configuration_defaults():
+def test_gemini_configuration_defaults(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
     settings = Settings(_env_file=None)
 
     assert settings.llm_provider == "gemini"
     assert settings.gemini_model == "gemini-2.5-flash"
     assert settings.gemini_api_key.get_secret_value() == ""
-
 
 def test_gemini_api_key_is_stored_as_secret():
     settings = Settings(
