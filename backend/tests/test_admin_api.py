@@ -5,7 +5,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
-from app.core.config import settings
 from app.db.session import get_db, get_engine
 from app.main import app
 from app.models.organization import Organization
@@ -37,6 +36,7 @@ def admin_api_context():
     )
     db.add(user)
     db.commit()
+    db.refresh(user)
 
     def override_get_db():
         yield db
@@ -64,27 +64,27 @@ def test_operations_dashboard_requires_authentication(admin_api_context):
 
 def test_organization_owner_is_not_automatically_platform_admin(
     admin_api_context,
-    monkeypatch,
 ):
     user = admin_api_context["user"]
+
+    assert user.role == "owner"
+    assert user.is_platform_admin is False
+
     app.dependency_overrides[get_current_user] = lambda: user
-    monkeypatch.setattr(settings, "platform_admin_emails", "")
 
     response = admin_api_context["client"].get("/admin/operations")
+
     assert response.status_code == 403
 
 
-def test_allowlisted_platform_admin_can_view_operations(
-    admin_api_context,
-    monkeypatch,
-):
+def test_explicit_platform_admin_can_view_operations(admin_api_context):
     user = admin_api_context["user"]
+    db = admin_api_context["db"]
+
+    user.is_platform_admin = True
+    db.commit()
+
     app.dependency_overrides[get_current_user] = lambda: user
-    monkeypatch.setattr(
-        settings,
-        "platform_admin_emails",
-        f"other@example.com, {user.email.upper()}",
-    )
 
     response = admin_api_context["client"].get("/admin/operations")
 

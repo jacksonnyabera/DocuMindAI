@@ -1,7 +1,9 @@
+
 import uuid
 from datetime import datetime
 
 from sqlalchemy import (
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -30,6 +32,11 @@ class User(Base):
             "organization_id",
             "id",
             name="uq_users_organization_id_id",
+        ),
+        Index(
+            "uq_users_email_lower",
+            text("lower(TRIM(BOTH FROM email))"),
+            unique=True,
         ),
     )
 
@@ -66,6 +73,13 @@ class User(Base):
         default="member",
     )
 
+    is_platform_admin: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -76,23 +90,3 @@ class User(Base):
         "Organization",
         back_populates="users",
     )
-
-    __table_args__ = (
-    UniqueConstraint(
-        "organization_id",
-        "email",
-        name="uq_users_organization_email",
-    ),
-    UniqueConstraint(
-        "organization_id",
-        "id",
-        name="uq_users_organization_id_id",
-    ),
-    Index(
-        "uq_users_email_lower",
-        text("lower(TRIM(BOTH FROM email))"),
-        unique=True,
-    ),
-)
-
-
