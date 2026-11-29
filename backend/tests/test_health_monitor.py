@@ -6,9 +6,9 @@ from app.models.document_job import DocumentJob
 from app.models.worker_registry import WorkerRegistry
 from app.services.health_monitor import get_health_snapshot
 
-
 def test_health_snapshot_counts_worker_states(db_context):
     db = db_context["db"]
+    baseline = get_health_snapshot(db)["workers"]
     now = datetime.now(timezone.utc)
 
     db.add_all([
@@ -35,9 +35,9 @@ def test_health_snapshot_counts_worker_states(db_context):
 
     snapshot = get_health_snapshot(db)
 
-    assert snapshot["workers"]["running"] == 1
-    assert snapshot["workers"]["stale"] == 1
-    assert snapshot["workers"]["stopped"] == 1
+    assert snapshot["workers"]["running"] == baseline["running"] + 1
+    assert snapshot["workers"]["stale"] == baseline["stale"] + 1
+    assert snapshot["workers"]["stopped"] == baseline["stopped"] + 1
 
 
 def test_health_snapshot_counts_job_states(db_context):
