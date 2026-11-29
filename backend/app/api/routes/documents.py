@@ -1,3 +1,4 @@
+import logging
 import uuid
 from pathlib import Path
 
@@ -24,7 +25,8 @@ from app.services.ingestion_service import ingest_document
 
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
-
+logger = logging.getLogger("documind.documents")
+logger.setLevel(logging.INFO)
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
@@ -128,6 +130,78 @@ def get_document(
     document, job = row
     return _document_response(document, job)
 
+@router.delete("/{document_id}")
+def delete_document(
+    document_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Delete an organization's document and its associated database records."""
+
+    document = (
+        db.query(Document)
+        .filter(
+            Document.id == document_id,
+            Document.organization_id == current_user.organization_id,
+        )
+        .with_for_update()
+        .first()
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+
+    stored_path = document.storage_path
+
+    try:
+        db.delete(document)
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        logger.exception(
+            "Database deletion failed for document %s.",
+            document_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not delete the document.",
+        )
+
+    # The database deletion is committed. Clean up the physical PDF.
+    storage_root = Path(settings.storage_dir).resolve()
+    file_path = Path(stored_path)
+
+    if not file_path.is_absolute():
+        file_path = storage_root / file_path
+
+    file_path = file_path.resolve()
+
+    try:
+        file_path.relative_to(storage_root)
+    except ValueError:
+        logger.error(
+            "Refusing to delete document file outside storage directory: %s",
+            file_path,
+        )
+    else:
+        try:
+            file_path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception(
+                "Document %s was deleted from the database, "
+                "but its file could not be removed: %s",
+                document_id,
+                file_path,
+            )
+
+    return {
+        "message": "Document deleted successfully.",
+        "document_id": str(document_id),
+    }
 
 @router.post(
     "/upload",

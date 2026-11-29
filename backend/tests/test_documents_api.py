@@ -11,6 +11,7 @@ from app.db.session import get_db, get_engine
 from app.main import app
 from app.models.organization import Organization
 from app.models.user import User
+from app.models.document_chunk import DocumentChunk
 
 
 @pytest.fixture
@@ -320,3 +321,127 @@ def test_list_documents_rejects_invalid_pagination(api_context):
     response = api_context["client"].get("/documents?limit=101")
 
     assert response.status_code == 422
+
+def test_delete_document_removes_database_records_and_pdf(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    document = _create_test_document(
+        db, user.organization_id, user.id, "delete-me.pdf"
+    )
+
+    chunk = DocumentChunk(
+        organization_id=user.organization_id,
+        document_id=document.id,
+        page_number=1,
+        chunk_index=0,
+        content="Confidential test document content.",
+        metadata_json={},
+    )
+    db.add(chunk)
+    db.commit()
+
+    # Put a real PDF inside the isolated test storage directory.
+    storage_dir = api_context["storage_dir"]
+    organization_dir = storage_dir / str(user.organization_id)
+    organization_dir.mkdir(parents=True, exist_ok=True)
+
+    pdf_path = organization_dir / f"{document.id}.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\nTest document")
+
+    document.storage_path = str(pdf_path)
+    db.commit()
+
+    response = api_context["client"].delete(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 200
+    assert response.json()["document_id"] == str(document.id)
+    assert not pdf_path.exists()
+
+    assert db.get(Document, document.id) is None
+
+    remaining_job = (
+        db.query(DocumentJob)
+        .filter(DocumentJob.document_id == document.id)
+        .first()
+    )
+    assert remaining_job is None
+
+
+def test_delete_document_returns_404_for_unknown_document(api_context):
+    response = api_context["client"].delete(
+        f"/documents/{uuid.uuid4()}"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Document not found."
+
+
+def test_delete_document_hides_other_organization_document(api_context):
+    db = api_context["db"]
+
+    other_organization = Organization(name="Private Organization")
+    db.add(other_organization)
+    db.flush()
+
+    other_user = User(
+        organization_id=other_organization.id,
+        email=f"{uuid.uuid4()}@example.com",
+        full_name="Private User",
+        password_hash="test-password-hash",
+        role="member",
+    )
+    db.add(other_user)
+    db.flush()
+
+    document = _create_test_document(
+        db,
+        other_organization.id,
+        other_user.id,
+        "private.pdf",
+    )
+
+    response = api_context["client"].delete(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 404
+    assert db.get(Document, document.id) is not None
+
+
+def test_delete_document_does_not_remove_file_outside_storage(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    document = _create_test_document(
+        db, user.organization_id, user.id, "unsafe-path.pdf"
+    )
+
+    outside_file = api_context["storage_dir"].parent / (
+        f"protected-{uuid.uuid4()}.pdf"
+    )
+    outside_file.write_bytes(b"%PDF-1.4\nProtected file")
+
+    document.storage_path = str(outside_file)
+    db.commit()
+
+    response = api_context["client"].delete(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 200
+    assert not db.query(Document).filter(
+        Document.id == document.id
+    ).first()
+    assert outside_file.exists()
+
+    remaining_chunk = (
+        db.query(DocumentChunk)
+        .filter(DocumentChunk.document_id == document.id)
+        .first()
+    )
+    assert remaining_chunk is None
+
+    outside_file.unlink()
