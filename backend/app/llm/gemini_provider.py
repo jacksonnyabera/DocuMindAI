@@ -1,5 +1,7 @@
+import time
 
 from google import genai
+from google.genai.errors import ClientError, ServerError
 from pydantic import SecretStr
 
 from app.llm.base import LLMProvider
@@ -8,10 +10,13 @@ from app.llm.base import LLMProvider
 class GeminiProvider(LLMProvider):
     """Gemini implementation of the LLM provider interface."""
 
+    MAX_ATTEMPTS = 3
+    RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
     def __init__(
         self,
         api_key: SecretStr | None = None,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash",
         client=None,
     ):
         if not model.strip():
@@ -20,7 +25,6 @@ class GeminiProvider(LLMProvider):
         self.model = model
 
         if client is not None:
-            # Allow dependency injection for automated tests.
             self.client = client
         else:
             if api_key is None or not api_key.get_secret_value().strip():
@@ -60,10 +64,26 @@ USER QUESTION:
 {question}
 """
 
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-        )
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                )
+                break
+
+            except (ServerError, ClientError) as exc:
+                if exc.code not in self.RETRYABLE_STATUS_CODES:
+                    raise RuntimeError(
+                        "Gemini could not process the request."
+                    ) from exc
+
+                if attempt == self.MAX_ATTEMPTS:
+                    raise RuntimeError(
+                        "Gemini is temporarily unavailable. Please try again later."
+                    ) from exc
+
+                time.sleep(2 ** (attempt - 1))
 
         answer = response.text
 

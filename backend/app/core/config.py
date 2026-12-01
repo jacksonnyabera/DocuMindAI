@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     # LLM configuration
     llm_provider: str = "gemini"
     gemini_api_key: SecretStr = SecretStr("")
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash"
 
     @model_validator(mode="after")
     def validate_production_security(self):

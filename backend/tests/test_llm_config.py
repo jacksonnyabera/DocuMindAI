@@ -10,7 +10,7 @@ def test_gemini_configuration_defaults(monkeypatch):
     settings = Settings(_env_file=None)
 
     assert settings.llm_provider == "gemini"
-    assert settings.gemini_model == "gemini-2.5-flash"
+    assert settings.gemini_model == "gemini-3.5-flash"
     assert settings.gemini_api_key.get_secret_value() == ""
 
 def test_gemini_api_key_is_stored_as_secret():

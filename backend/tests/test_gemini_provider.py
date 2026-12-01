@@ -3,7 +3,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.llm.gemini_provider import GeminiProvider
-
+from google.genai.errors import ServerError
 
 class FakeResponse:
     def __init__(self, text):
@@ -33,7 +33,7 @@ def test_gemini_provider_generates_answer():
     )
 
     provider = GeminiProvider(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash",
         client=fake_client,
     )
 
@@ -43,7 +43,7 @@ def test_gemini_provider_generates_answer():
     )
 
     assert answer == "Customers have 30 days to request a refund."
-    assert fake_client.models.last_model == "gemini-2.5-flash"
+    assert fake_client.models.last_model == "gemini-3.5-flash"
 
 
 def test_gemini_prompt_contains_question_and_evidence():
@@ -101,5 +101,139 @@ def test_gemini_provider_accepts_secret_key():
         client=FakeClient(FakeResponse("Test answer")),
     )
 
-    assert provider.model == "gemini-2.5-flash"
+    assert provider.model == "gemini-3.5-flash"
     assert "test-secret-key" not in repr(provider)
+
+
+def test_gemini_provider_retries_after_temporary_server_error(monkeypatch):
+    class RetryModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, model, contents):
+            self.calls += 1
+
+            if self.calls == 1:
+                raise ServerError(
+                    503,
+                    {"error": {"message": "Temporary unavailable"}},
+                )
+
+            return FakeResponse("Successful answer")
+
+    fake_client = FakeClient(FakeResponse("Unused response"))
+    fake_client.models = RetryModels()
+
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.llm.gemini_provider.time.sleep",
+        lambda seconds: sleep_calls.append(seconds),
+    )
+
+    provider = GeminiProvider(client=fake_client)
+
+    answer = provider.generate_answer(
+        "What is the refund policy?",
+        "Refunds are available within 30 days.",
+    )
+
+    assert answer == "Successful answer"
+    assert fake_client.models.calls == 2
+    assert sleep_calls == [1]
+
+
+def test_gemini_provider_stops_after_maximum_retries(monkeypatch):
+    class FailingModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, model, contents):
+            self.calls += 1
+            raise ServerError(
+                503,
+                {"error": {"message": "Temporary unavailable"}},
+            )
+
+    fake_client = FakeClient(FakeResponse("Unused response"))
+    fake_client.models = FailingModels()
+
+    sleep_calls = []
+    monkeypatch.setattr(
+        "app.llm.gemini_provider.time.sleep",
+        lambda seconds: sleep_calls.append(seconds),
+    )
+
+    provider = GeminiProvider(client=fake_client)
+
+    with pytest.raises(RuntimeError, match="temporarily unavailable"):
+        provider.generate_answer(
+            "What is the refund policy?",
+            "Refunds are available within 30 days.",
+        )
+
+    assert fake_client.models.calls == 3
+    assert sleep_calls == [1, 2]
+
+
+def test_gemini_provider_does_not_retry_permanent_server_error(monkeypatch):
+    class FailingModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, model, contents):
+            self.calls += 1
+            raise ServerError(
+                404,
+                {"error": {"message": "Model not found"}},
+            )
+
+    fake_client = FakeClient(FakeResponse("Unused response"))
+    fake_client.models = FailingModels()
+
+    provider = GeminiProvider(client=fake_client)
+
+    with pytest.raises(RuntimeError, match="could not process"):
+        provider.generate_answer(
+            "What is the refund policy?",
+            "Refunds are available within 30 days.",
+        )
+
+    assert fake_client.models.calls == 1
+
+
+def test_gemini_provider_retries_rate_limit_error(monkeypatch):
+    from google.genai.errors import ClientError
+
+    class RateLimitedModels:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_content(self, model, contents):
+            self.calls += 1
+
+            if self.calls == 1:
+                raise ClientError(
+                    429,
+                    {"error": {"message": "Rate limit exceeded"}},
+                )
+
+            return FakeResponse("Successful answer")
+
+    fake_client = FakeClient(FakeResponse("Unused response"))
+    fake_client.models = RateLimitedModels()
+
+    monkeypatch.setattr(
+        "app.llm.gemini_provider.time.sleep",
+        lambda seconds: None,
+    )
+
+    provider = GeminiProvider(client=fake_client)
+
+    answer = provider.generate_answer(
+        "What is the refund policy?",
+        "Refunds are available within 30 days.",
+    )
+
+    assert answer == "Successful answer"
+    assert fake_client.models.calls == 2
+
