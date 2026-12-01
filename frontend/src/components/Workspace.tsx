@@ -10,6 +10,13 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
+import { Badge, type BadgeTone } from "@/components/ui/Badge";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { Skeleton } from "@/components/ui/Skeleton";
+
+/* -------------------------------------------------------------------- */
+/* Types                                                                 */
+/* -------------------------------------------------------------------- */
 
 type Profile = {
   full_name: string;
@@ -50,30 +57,34 @@ type WorkspaceProps = {
 
 type View = "chat" | "documents";
 
+/* -------------------------------------------------------------------- */
+/* Static data                                                           */
+/* -------------------------------------------------------------------- */
+
 const SUGGESTIONS = [
   {
     icon: "search",
     title: "Understand a document",
     prompt: "Summarize the key points in my uploaded documents.",
-    description: "Get a clear summary of your records",
+    description: "A clear summary of any record",
   },
   {
     icon: "file",
     title: "Find financial information",
     prompt: "Find important financial figures in my documents.",
-    description: "Locate figures, amounts and details",
+    description: "Figures, amounts and totals",
   },
   {
     icon: "clock",
     title: "Prepare for deadlines",
     prompt: "What tax deadlines should our firm prepare for?",
-    description: "Look for dates and obligations",
+    description: "Dates, obligations and filings",
   },
   {
     icon: "check",
     title: "Review records",
     prompt: "What information appears to be missing from these records?",
-    description: "Identify gaps in available information",
+    description: "Gaps in the current records",
   },
 ] as const;
 
@@ -104,7 +115,9 @@ function getErrorMessage(data: unknown, fallback: string): string {
   return fallback;
 }
 
-function readableStatus(status: string): string {
+type DocumentLabel = "Ready" | "Preparing" | "Getting ready" | "Needs attention";
+
+function documentLabel(status: string): DocumentLabel {
   switch (status.toLowerCase()) {
     case "completed":
     case "ready":
@@ -121,11 +134,17 @@ function readableStatus(status: string): string {
   }
 }
 
-function statusClass(status: string): string {
-  const label = readableStatus(status);
-  if (label === "Ready") return "dm-status ready";
-  if (label === "Needs attention") return "dm-status failed";
-  return "dm-status";
+function documentBadgeTone(label: DocumentLabel): BadgeTone {
+  switch (label) {
+    case "Ready":
+      return "success";
+    case "Preparing":
+      return "warning";
+    case "Needs attention":
+      return "danger";
+    default:
+      return "neutral";
+  }
 }
 
 function formatDate(value: string): string {
@@ -147,7 +166,7 @@ function isPdf(file: File): boolean {
 }
 
 /* -------------------------------------------------------------------- */
-/* Icon                                                                  */
+/* Icons                                                                 */
 /* -------------------------------------------------------------------- */
 
 type IconName =
@@ -165,7 +184,8 @@ type IconName =
   | "refresh"
   | "check"
   | "clock"
-  | "spark";
+  | "spark"
+  | "copy";
 
 const ICON_PATHS: Record<IconName, ReactNode> = {
   plus: <path d="M12 5v14M5 12h14" />,
@@ -227,9 +247,12 @@ const ICON_PATHS: Record<IconName, ReactNode> = {
     </>
   ),
   spark: (
+    <path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" />
+  ),
+  copy: (
     <>
-      <path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" />
-      <path d="m19 14 1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1z" />
+      <rect x="9" y="9" width="11" height="11" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
     </>
   ),
 };
@@ -248,7 +271,7 @@ function Icon({ name, size = 19 }: { name: IconName; size?: number }) {
       aria-hidden="true"
       focusable="false"
     >
-      {ICON_PATHS[name] ?? ICON_PATHS.file}
+      {ICON_PATHS[name]}
     </svg>
   );
 }
@@ -276,6 +299,7 @@ export default function Workspace({
   const [notice, setNotice] = useState<{ tone: "info" | "error"; text: string } | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
   const [dragActive, setDragActive] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -309,7 +333,7 @@ export default function Workspace({
         : data &&
             typeof data === "object" &&
             Array.isArray((data as { documents?: unknown }).documents)
-          ? ((data as { documents: unknown[] }).documents)
+          ? (data as { documents: unknown[] }).documents
           : [];
 
       setDocuments(items as DocumentItem[]);
@@ -325,10 +349,7 @@ export default function Workspace({
   }, []);
 
   useEffect(() => {
-    const initialLoad = window.setTimeout(() => {
-      void loadDocuments();
-    }, 0);
-
+    const initialLoad = window.setTimeout(() => void loadDocuments(), 0);
     return () => window.clearTimeout(initialLoad);
   }, [loadDocuments]);
 
@@ -455,6 +476,23 @@ export default function Workspace({
     void sendMessage(undefined, prompt);
   }
 
+  function retryLastQuestion() {
+    const lastUser = [...messages].reverse().find((m) => m.role === "user");
+    if (!lastUser) return;
+    setMessages((current) => current.filter((m) => m.id !== lastUser.id && m.role !== "assistant"));
+    void sendMessage(undefined, lastUser.content);
+  }
+
+  async function copyMessage(id: string, content: string) {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      // Clipboard may be unavailable; silently no-op.
+    }
+  }
+
   /* ---------------------------------------------------------------- */
   /* Upload                                                           */
   /* ---------------------------------------------------------------- */
@@ -462,10 +500,7 @@ export default function Workspace({
   const uploadDocument = useCallback(
     async (file: File) => {
       if (!isPdf(file)) {
-        setNotice({
-          tone: "error",
-          text: "Please choose a PDF file.",
-        });
+        setNotice({ tone: "error", text: "Please choose a PDF file." });
         return;
       }
       if (uploading) return;
@@ -544,7 +579,8 @@ export default function Workspace({
   );
 
   const readyCount = documents.filter(
-    (document) => readableStatus(document.job_status || document.status) === "Ready",
+    (document) =>
+      documentLabel(document.job_status || document.status) === "Ready",
   ).length;
 
   /* ---------------------------------------------------------------- */
@@ -552,9 +588,7 @@ export default function Workspace({
   /* ---------------------------------------------------------------- */
 
   return (
-    <main
-      className={`dm-app${sidebarOpen ? "" : " dm-sidebar-collapsed"}`}
-    >
+    <main className={`dm-app${sidebarOpen ? "" : " dm-sidebar-collapsed"}`}>
       {sidebarOpen && (
         <button
           type="button"
@@ -574,7 +608,7 @@ export default function Workspace({
             aria-label="DocuMindAI home"
           >
             <span className="dm-brand-mark" aria-hidden="true">
-              <Icon name="spark" size={19} />
+              <Icon name="spark" size={18} />
             </span>
             <span className="dm-brand-name">
               DocuMind<span>AI</span>
@@ -590,11 +624,7 @@ export default function Workspace({
           </button>
         </div>
 
-        <button
-          className="dm-new-chat"
-          type="button"
-          onClick={startNewChat}
-        >
+        <button className="dm-new-chat" type="button" onClick={startNewChat}>
           <Icon name="plus" size={18} />
           <span>New chat</span>
         </button>
@@ -682,9 +712,7 @@ export default function Workspace({
             <div className="dm-breadcrumb">
               <span>Workspace</span>
               <Icon name="chevron" size={14} />
-              <strong>
-                {view === "chat" ? "AI assistant" : "My documents"}
-              </strong>
+              <strong>{view === "chat" ? "AI assistant" : "My documents"}</strong>
             </div>
           </div>
           <div className="dm-topbar-right">
@@ -709,14 +737,13 @@ export default function Workspace({
             {!hasMessages ? (
               <div className="dm-welcome">
                 <div className="dm-welcome-symbol" aria-hidden="true">
-                  <Icon name="spark" size={24} />
+                  <Icon name="spark" size={22} />
                 </div>
                 <p className="dm-eyebrow">Your firm&apos;s AI assistant</p>
                 <h1>Good day, {firstName}.</h1>
                 <p className="dm-welcome-copy">
-                  Your documents hold the details. I help you find them.
-                  <br className="dm-desktop-break" />
-                  Ask a question or choose a place to start.
+                  Your documents hold the details. I help you find them. Ask a
+                  question or choose a place to start.
                 </p>
 
                 <div className="dm-suggestions">
@@ -728,14 +755,8 @@ export default function Workspace({
                       onClick={() => chooseSuggestion(suggestion.prompt)}
                       disabled={sending}
                     >
-                      <span
-                        className="dm-suggestion-icon"
-                        aria-hidden="true"
-                      >
-                        <Icon
-                          name={suggestion.icon as IconName}
-                          size={17}
-                        />
+                      <span className="dm-suggestion-icon" aria-hidden="true">
+                        <Icon name={suggestion.icon as IconName} size={17} />
                       </span>
                       <span className="dm-suggestion-content">
                         <strong>{suggestion.title}</strong>
@@ -760,10 +781,7 @@ export default function Workspace({
                     </span>
                     <span>
                       <strong>Add your first document</strong>
-                      <small>
-                        Upload a PDF to start exploring your firm&apos;s
-                        knowledge
-                      </small>
+                      <small>Upload a PDF to start exploring your firm&apos;s knowledge</small>
                     </span>
                     <Icon name="chevron" size={16} />
                   </button>
@@ -773,7 +791,15 @@ export default function Workspace({
               <div className="dm-message-scroll">
                 <div className="dm-message-column">
                   {messages.map((message) => (
-                    <MessageRow key={message.id} message={message} />
+                    <MessageRow
+                      key={message.id}
+                      message={message}
+                      copied={copiedId === message.id}
+                      onCopy={() => void copyMessage(message.id, message.content)}
+                      onRetry={
+                        message.isError ? retryLastQuestion : undefined
+                      }
+                    />
                   ))}
                   {sending && <ThinkingRow />}
                   <div ref={bottomRef} />
@@ -811,7 +837,7 @@ export default function Workspace({
                   </button>
                   <div className="dm-composer-actions">
                     <span className="dm-enter-hint">
-                      Enter to send · Shift + Enter for a new line
+                      Enter to send · Shift+Enter for new line
                     </span>
                     <button
                       type="submit"
@@ -836,10 +862,7 @@ export default function Workspace({
               <div>
                 <p className="dm-eyebrow">Your workspace</p>
                 <h1>My documents</h1>
-                <p>
-                  Keep your firm&apos;s knowledge together and ready to
-                  explore.
-                </p>
+                <p>Keep your firm&apos;s knowledge together and ready to explore.</p>
               </div>
               <button
                 className="dm-primary-button"
@@ -870,10 +893,10 @@ export default function Workspace({
               style={
                 dragActive
                   ? {
-                      outline: "2px dashed var(--dm-green-700)",
+                      outline: "2px dashed var(--green-800)",
                       outlineOffset: "-4px",
-                      background: "var(--dm-green-50)",
-                      borderRadius: "var(--dm-radius)",
+                      background: "var(--green-50)",
+                      borderRadius: "var(--radius)",
                     }
                   : undefined
               }
@@ -930,45 +953,55 @@ export default function Workspace({
                 </button>
               </div>
             ) : documentsLoading && documents.length === 0 ? (
-              <div className="dm-state-card" aria-busy="true">
-                <div className="dm-loading-spinner" aria-hidden="true" />
-                <strong>Loading your documents</strong>
-                <p>This should only take a moment.</p>
+              <div className="dm-document-table-wrap" aria-busy="true">
+                <div className="dm-library-summary">
+                  <Skeleton width={96} height={10} />
+                  <Skeleton width={64} height={10} />
+                </div>
+                {[0, 1, 2].map((i) => (
+                  <div className="dm-document-row" key={i}>
+                    <Skeleton width={36} height={36} radius="var(--radius-sm)" />
+                    <div className="dm-document-info" style={{ gap: 6 }}>
+                      <Skeleton width="60%" height={12} />
+                      <Skeleton width="30%" height={10} />
+                    </div>
+                    <Skeleton width={52} height={10} />
+                    <Skeleton width={88} height={22} radius="var(--radius-full)" />
+                  </div>
+                ))}
               </div>
             ) : visibleDocuments.length === 0 ? (
-              <div className="dm-state-card dm-empty-library">
-                <div className="dm-empty-icon" aria-hidden="true">
-                  <Icon name="folder" size={25} />
-                </div>
-                <h2>
-                  {searchTerm ? "No matching documents" : "No documents yet"}
-                </h2>
-                <p>
-                  {searchTerm
+              <EmptyState
+                icon={<Icon name="folder" size={22} />}
+                title={
+                  searchTerm ? "No matching documents" : "No documents yet"
+                }
+                copy={
+                  searchTerm
                     ? "Try another search term."
-                    : "Upload your first PDF and start asking questions about your firm's records."}
-                </p>
-                {!searchTerm && (
-                  <button
-                    className="dm-primary-button"
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={uploading}
-                  >
-                    <Icon name="plus" size={17} />
-                    <span>Upload a PDF</span>
-                  </button>
-                )}
-              </div>
+                    : "Upload your first PDF and start asking questions about your firm's records."
+                }
+                action={
+                  !searchTerm ? (
+                    <button
+                      className="dm-primary-button"
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={uploading}
+                    >
+                      <Icon name="plus" size={17} />
+                      <span>Upload a PDF</span>
+                    </button>
+                  ) : null
+                }
+              />
             ) : (
               <>
                 <div className="dm-document-table-wrap">
                   <div className="dm-library-summary">
                     <span>
                       {visibleDocuments.length}{" "}
-                      {visibleDocuments.length === 1
-                        ? "document"
-                        : "documents"}
+                      {visibleDocuments.length === 1 ? "document" : "documents"}
                     </span>
                     <span>
                       {readyCount} ready
@@ -978,7 +1011,7 @@ export default function Workspace({
 
                   <div className="dm-document-list">
                     {visibleDocuments.map((document) => {
-                      const label = readableStatus(
+                      const label = documentLabel(
                         document.job_status || document.status,
                       );
                       return (
@@ -999,15 +1032,7 @@ export default function Workspace({
                             {document.total_pages || 0}{" "}
                             {document.total_pages === 1 ? "page" : "pages"}
                           </div>
-                          <div
-                            className={statusClass(
-                              document.job_status || document.status,
-                            )}
-                            aria-label={`Status: ${label}`}
-                          >
-                            <span aria-hidden="true" />
-                            {label}
-                          </div>
+                          <Badge tone={documentBadgeTone(label)}>{label}</Badge>
                         </div>
                       );
                     })}
@@ -1036,7 +1061,17 @@ export default function Workspace({
 /* Row components                                                        */
 /* -------------------------------------------------------------------- */
 
-function MessageRow({ message }: { message: Message }) {
+function MessageRow({
+  message,
+  copied,
+  onCopy,
+  onRetry,
+}: {
+  message: Message;
+  copied: boolean;
+  onCopy: () => void;
+  onRetry?: () => void;
+}) {
   if (message.role === "user") {
     return (
       <article className="dm-message dm-message-user">
@@ -1053,7 +1088,7 @@ function MessageRow({ message }: { message: Message }) {
       aria-live={message.isError ? "assertive" : "off"}
     >
       <div className="dm-assistant-avatar" aria-hidden="true">
-        <Icon name="spark" size={17} />
+        <Icon name="spark" size={15} />
       </div>
       <div className="dm-message-body">
         <div className="dm-message-author">DocuMindAI</div>
@@ -1070,17 +1105,38 @@ function MessageRow({ message }: { message: Message }) {
                   title={`${source.filename}, page ${source.page_number}`}
                 >
                   <span className="dm-source-file" aria-hidden="true">
-                    <Icon name="file" size={15} />
+                    <Icon name="file" size={13} />
                   </span>
                   <span className="dm-source-name">{source.filename}</span>
-                  <span className="dm-source-page">
-                    Page {source.page_number}
-                  </span>
+                  <span className="dm-source-page">p. {source.page_number}</span>
                 </span>
               ))}
             </div>
           </div>
         )}
+
+        <div className="dm-message-actions">
+          <button
+            type="button"
+            className="dm-message-action"
+            onClick={onCopy}
+            aria-label="Copy answer"
+          >
+            <Icon name="copy" size={13} />
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          {onRetry && (
+            <button
+              type="button"
+              className="dm-message-action"
+              onClick={onRetry}
+              aria-label="Retry"
+            >
+              <Icon name="refresh" size={13} />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
       </div>
     </article>
   );
@@ -1094,7 +1150,7 @@ function ThinkingRow() {
       aria-label="DocuMindAI is thinking"
     >
       <div className="dm-assistant-avatar" aria-hidden="true">
-        <Icon name="spark" size={17} />
+        <Icon name="spark" size={15} />
       </div>
       <div className="dm-message-body">
         <div className="dm-message-author">DocuMindAI</div>
