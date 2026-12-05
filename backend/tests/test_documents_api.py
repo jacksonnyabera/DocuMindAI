@@ -12,7 +12,11 @@ from app.main import app
 from app.models.organization import Organization
 from app.models.user import User
 from app.models.document_chunk import DocumentChunk
+from datetime import datetime, timedelta, timezone
 
+from app.models.organization_storage import OrganizationStorage
+from app.models.subscription import Subscription
+from app.models.subscription_plan import SubscriptionPlan
 
 @pytest.fixture
 def api_context(tmp_path, monkeypatch):
@@ -44,6 +48,32 @@ def api_context(tmp_path, monkeypatch):
     )
     db.add(user)
     db.flush()
+
+    free_plan = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.slug == "free")
+        .one()
+    )
+
+    now = datetime.now(timezone.utc)
+
+    subscription = Subscription(
+        organization_id=organization.id,
+        plan_id=free_plan.id,
+        status="active",
+        billing_interval="monthly",
+        currency=free_plan.currency,
+        price_amount=free_plan.monthly_price_amount,
+        current_period_start=now,
+        current_period_end=now + timedelta(days=30),
+    )
+
+    storage = OrganizationStorage(
+        organization_id=organization.id,
+        used_bytes=0,
+    )
+
+    db.add_all([subscription, storage])
     db.commit()
 
     def override_get_db():
@@ -91,6 +121,133 @@ def test_upload_valid_pdf(api_context):
 
     assert len(saved_files) == 1
     assert saved_files[0].read_bytes().startswith(b"%PDF-")
+
+def test_upload_increments_organization_storage(api_context):
+    db = api_context["db"]
+    client = api_context["client"]
+
+    pdf_content = b"%PDF-1.4 storage-accounting-test"
+
+    response = client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "storage-test.pdf",
+                pdf_content,
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 201
+
+    storage = (
+        db.query(OrganizationStorage)
+        .filter(
+            OrganizationStorage.organization_id
+            == api_context["user"].organization_id
+        )
+        .one()
+    )
+
+    assert storage.used_bytes == len(pdf_content)
+
+    document = (
+        db.query(Document)
+        .filter(Document.id == uuid.UUID(response.json()["id"]))
+        .one()
+    )
+
+    assert document.file_size_bytes == len(pdf_content)
+
+
+def test_upload_rejects_when_document_quota_is_reached(api_context):
+    db = api_context["db"]
+    client = api_context["client"]
+
+    plan = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.slug == "free")
+        .one()
+    )
+    plan.max_documents = 0
+    db.flush()
+
+    response = client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "quota-test.pdf",
+                b"%PDF-1.4 document-limit-test",
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Your plan's document limit has been reached."
+    )
+
+    assert (
+        db.query(Document)
+        .filter(
+            Document.organization_id == api_context["user"].organization_id
+        )
+        .count()
+        == 0
+    )
+
+
+def test_upload_rejects_when_storage_quota_is_exceeded(api_context):
+    db = api_context["db"]
+    client = api_context["client"]
+
+    plan = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.slug == "free")
+        .one()
+    )
+    plan.max_storage_bytes = 10
+    db.flush()
+
+    pdf_content = b"%PDF-1.4 storage-limit-test"
+
+    response = client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "storage-limit.pdf",
+                pdf_content,
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Your plan's storage limit has been reached."
+    )
+
+    storage = (
+        db.query(OrganizationStorage)
+        .filter(
+            OrganizationStorage.organization_id
+            == api_context["user"].organization_id
+        )
+        .one()
+    )
+
+    assert storage.used_bytes == 0
+
+    assert (
+        db.query(Document)
+        .filter(
+            Document.organization_id == api_context["user"].organization_id
+        )
+        .count()
+        == 0
+    )
 
 
 def test_upload_rejects_invalid_pdf_signature(api_context):
@@ -445,3 +602,36 @@ def test_delete_document_does_not_remove_file_outside_storage(api_context):
     assert remaining_chunk is None
 
     outside_file.unlink()
+
+def test_delete_document_decrements_organization_storage(api_context):
+    db = api_context["db"]
+    user = api_context["user"]
+
+    document = _create_test_document(
+        db,
+        user.organization_id,
+        user.id,
+        "storage-delete-test.pdf",
+    )
+
+    file_size = 125
+    document.file_size_bytes = file_size
+
+    storage = (
+        db.query(OrganizationStorage)
+        .filter(
+            OrganizationStorage.organization_id == user.organization_id
+        )
+        .one()
+    )
+    storage.used_bytes = file_size
+    db.commit()
+
+    response = api_context["client"].delete(
+        f"/documents/{document.id}"
+    )
+
+    assert response.status_code == 200
+
+    db.refresh(storage)
+    assert storage.used_bytes == 0

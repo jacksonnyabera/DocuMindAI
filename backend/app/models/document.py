@@ -4,12 +4,14 @@ from datetime import datetime
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    BigInteger,
     ForeignKeyConstraint,
     String,
     UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 
 from app.db.base import Base
 
@@ -57,6 +59,13 @@ class Document(Base):
     file_type: Mapped[str] = mapped_column(
         String(100),
         nullable=False,
+    )
+
+    file_size_bytes: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default="0",
     )
 
     storage_path: Mapped[str] = mapped_column(

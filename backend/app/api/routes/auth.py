@@ -11,6 +11,13 @@ from app.db.session import get_db
 from app.models.organization import Organization
 from app.models.user import User
 from app.schemas.auth import RegisterRequest, TokenResponse
+import calendar
+from datetime import datetime, timezone
+
+from app.models.organization_storage import OrganizationStorage
+from app.models.organization_usage import OrganizationUsage
+from app.models.subscription import Subscription
+from app.models.subscription_plan import SubscriptionPlan
 
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -33,12 +40,27 @@ def create_token_response(user: User) -> dict:
         "role": user.role,
     }
 
+def add_calendar_month(value: datetime) -> datetime:
+    """Add one calendar month, clamping to the last valid day."""
+    month = value.month % 12 + 1
+    year = value.year + (value.month // 12)
+    day = min(
+        value.day,
+        calendar.monthrange(year, month)[1],
+    )
+
+    return value.replace(
+        year=year,
+        month=month,
+        day=day,
+    )
 
 @router.post(
     "/register",
     response_model=TokenResponse,
     status_code=status.HTTP_201_CREATED,
 )
+
 def register(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
@@ -67,7 +89,30 @@ def register(
         name=payload.organization_name,
     )
 
+       
     try:
+        free_plan = (
+            db.query(SubscriptionPlan)
+            .filter(
+                SubscriptionPlan.slug == "free",
+                SubscriptionPlan.is_active.is_(True),
+            )
+            .first()
+        )
+
+        if free_plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Registration is temporarily unavailable.",
+            )
+
+        now = datetime.now(timezone.utc)
+        period_end = add_calendar_month(now)
+
+        organization = Organization(
+            name=payload.organization_name,
+        )
+
         db.add(organization)
         db.flush()
 
@@ -79,7 +124,35 @@ def register(
             role="owner",
         )
 
-        db.add(user)
+        subscription = Subscription(
+            organization_id=organization.id,
+            plan_id=free_plan.id,
+            status="active",
+            billing_interval="monthly",
+            currency=free_plan.currency,
+            price_amount=free_plan.monthly_price_amount,
+            current_period_start=now,
+            current_period_end=period_end,
+        )
+
+        usage = OrganizationUsage(
+            organization_id=organization.id,
+            period_start=now.date(),
+            period_end=period_end.date(),
+        )
+
+        storage = OrganizationStorage(
+            organization_id=organization.id,
+            used_bytes=0,
+        )
+
+        db.add_all([
+            user,
+            subscription,
+            usage,
+            storage,
+        ])
+
         db.commit()
         db.refresh(user)
 
@@ -96,7 +169,6 @@ def register(
     except Exception:
         db.rollback()
         raise
-
 
 @router.post(
     "/login",

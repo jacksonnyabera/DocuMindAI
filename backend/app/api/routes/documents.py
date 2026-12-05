@@ -11,6 +11,8 @@ from fastapi import (
     UploadFile,
     status,
 )
+from datetime import datetime, timezone
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
@@ -22,6 +24,10 @@ from app.models.document_job import DocumentJob
 from app.models.user import User
 from app.schemas.document import DocumentResponse
 from app.services.ingestion_service import ingest_document
+from app.models.organization import Organization
+from app.models.organization_storage import OrganizationStorage
+from app.models.subscription import Subscription
+from app.models.subscription_plan import SubscriptionPlan
 
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -46,6 +52,41 @@ def safe_filename(filename: str | None) -> str:
         )
 
     return name[:255]
+
+def get_organization_quota(
+    db: Session,
+    organization_id: uuid.UUID,
+):
+    """Get the organization's current subscription and plan limits."""
+
+    now = datetime.now(timezone.utc)
+
+    subscription = (
+        db.query(Subscription, SubscriptionPlan)
+        .join(
+            SubscriptionPlan,
+            Subscription.plan_id == SubscriptionPlan.id,
+        )
+        .filter(
+            Subscription.organization_id == organization_id,
+            Subscription.status.in_(
+                ["active", "trialing", "past_due"]
+            ),
+            Subscription.current_period_end > now,
+            Subscription.ended_at.is_(None),
+            SubscriptionPlan.is_active.is_(True),
+        )
+        .order_by(Subscription.created_at.desc())
+        .first()
+    )
+
+    if subscription is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization does not have an active subscription.",
+        )
+
+    return subscription
 
 
 def _document_response(document: Document, job: DocumentJob | None):
@@ -136,29 +177,69 @@ def delete_document(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Delete an organization's document and its associated database records."""
+    """Delete an organization's document and update storage accounting."""
 
-    document = (
-        db.query(Document)
-        .filter(
-            Document.id == document_id,
-            Document.organization_id == current_user.organization_id,
-        )
-        .with_for_update()
-        .first()
-    )
-
-    if document is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found.",
-        )
-
-    stored_path = document.storage_path
+    organization_id = current_user.organization_id
 
     try:
+        # Lock the organization first to serialize document mutations.
+        organization = (
+            db.query(Organization)
+            .filter(Organization.id == organization_id)
+            .with_for_update()
+            .first()
+        )
+
+        if organization is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Organization not found.",
+            )
+
+        storage = (
+            db.query(OrganizationStorage)
+            .filter(
+                OrganizationStorage.organization_id == organization_id
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if storage is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Organization storage accounting is unavailable.",
+            )
+
+        document = (
+            db.query(Document)
+            .filter(
+                Document.id == document_id,
+                Document.organization_id == organization_id,
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if document is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Document not found.",
+            )
+
+        stored_path = document.storage_path
+
+        storage.used_bytes = max(
+            0,
+            storage.used_bytes - document.file_size_bytes,
+        )
+
         db.delete(document)
         db.commit()
+
+    except HTTPException:
+        db.rollback()
+        raise
 
     except Exception:
         db.rollback()
@@ -171,7 +252,7 @@ def delete_document(
             detail="Could not delete the document.",
         )
 
-    # The database deletion is committed. Clean up the physical PDF.
+    # Database deletion is committed. Clean up the physical PDF.
     storage_root = Path(settings.storage_dir).resolve()
     file_path = Path(stored_path)
 
@@ -212,7 +293,7 @@ def upload_document(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Save a PDF and enqueue its processing in one database transaction."""
+    """Save a PDF, enforce subscription quotas, and enqueue processing."""
 
     if file.content_type != "application/pdf":
         raise HTTPException(
@@ -234,6 +315,58 @@ def upload_document(
     first_chunk = True
 
     try:
+        # Serialize document mutations for this organization.
+        organization = (
+            db.query(Organization)
+            .filter(Organization.id == organization_id)
+            .with_for_update()
+            .first()
+        )
+
+        if organization is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Organization not found.",
+            )
+
+        # Returns (Subscription, SubscriptionPlan).
+        subscription, plan = get_organization_quota(
+            db,
+            organization_id,
+        )
+
+        storage = (
+            db.query(OrganizationStorage)
+            .filter(
+                OrganizationStorage.organization_id == organization_id
+            )
+            .with_for_update()
+            .first()
+        )
+
+        if storage is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Organization storage accounting is unavailable.",
+            )
+
+        # Enforce the maximum number of currently stored documents.
+        document_count = (
+            db.query(func.count(Document.id))
+            .filter(Document.organization_id == organization_id)
+            .scalar()
+            or 0
+        )
+
+        if (
+            plan.max_documents is not None
+            and document_count >= plan.max_documents
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Your plan's document limit has been reached.",
+            )
+
         organization_dir.mkdir(parents=True, exist_ok=True)
 
         with storage_path.open("xb") as destination:
@@ -249,6 +382,17 @@ def upload_document(
                     raise HTTPException(
                         status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                         detail="PDF exceeds the maximum upload size.",
+                    )
+
+                # Enforce the organization's storage quota while streaming.
+                if (
+                    plan.max_storage_bytes is not None
+                    and storage.used_bytes + total_bytes
+                    > plan.max_storage_bytes
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Your plan's storage limit has been reached.",
                     )
 
                 if first_chunk:
@@ -275,6 +419,7 @@ def upload_document(
             filename=filename,
             file_type="application/pdf",
             storage_path=str(storage_path),
+            file_size_bytes=total_bytes,
             status="pending",
             total_pages=0,
             total_chunks=0,
@@ -287,6 +432,9 @@ def upload_document(
             attempts=0,
             max_attempts=3,
         )
+
+        # Update permanent storage accounting in the same transaction.
+        storage.used_bytes += total_bytes
 
         db.add(document)
         db.add(job)
@@ -309,6 +457,10 @@ def upload_document(
     except Exception:
         db.rollback()
         storage_path.unlink(missing_ok=True)
+        logger.exception(
+            "Failed to upload document for organization %s.",
+            organization_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not save the uploaded document.",

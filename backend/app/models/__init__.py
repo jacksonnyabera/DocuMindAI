@@ -4,6 +4,10 @@ from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.document_job import DocumentJob
 from app.models.worker_registry import WorkerRegistry
+from app.models.subscription_plan import SubscriptionPlan
+from app.models.subscription import Subscription
+from app.models.organization_usage import OrganizationUsage
+from app.models.organization_storage import OrganizationStorage
 
 __all__ = [
     "Organization",
@@ -12,4 +16,8 @@ __all__ = [
     "DocumentChunk",
     "DocumentJob",
     "WorkerRegistry",
+    "SubscriptionPlan",
+    "Subscription",
+    "OrganizationUsage",
+    "OrganizationStorage",
 ]
