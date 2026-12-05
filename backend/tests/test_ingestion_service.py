@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy.orm import Session
@@ -6,10 +7,14 @@ from sqlalchemy.orm import Session
 from app.db.session import get_engine
 from app.embeddings.fake import FakeEmbeddingProvider
 from app.models.document import Document
-from app.models.organization import Organization
-from app.models.user import User
 from app.models.document_chunk import DocumentChunk
+from app.models.organization import Organization
+from app.models.organization_usage import OrganizationUsage
+from app.models.subscription import Subscription
+from app.models.subscription_plan import SubscriptionPlan
+from app.models.user import User
 from app.services import ingestion_service
+from app.services.subscription_usage import PageQuotaExceededError
 
 
 @pytest.fixture
@@ -29,6 +34,9 @@ def db_context():
         expire_on_commit=False,
     )
 
+    now = datetime.now(timezone.utc)
+    period_end = now + timedelta(days=30)
+
     organization = Organization(name="Ingestion Test Company")
 
     db.add(organization)
@@ -45,6 +53,51 @@ def db_context():
     db.add(user)
     db.flush()
 
+    plan = (
+        db.query(SubscriptionPlan)
+        .filter(SubscriptionPlan.slug == "free")
+        .one_or_none()
+    )
+
+    if plan is None:
+        plan = SubscriptionPlan(
+            name="Free",
+            slug="free",
+            currency="KES",
+            monthly_price_amount=0,
+            annual_price_amount=0,
+            max_documents=50,
+            max_storage_bytes=524288000,
+            monthly_ai_queries=100,
+            monthly_pages_processed=500,
+            is_active=True,
+        )
+
+        db.add(plan)
+        db.flush()
+
+    subscription = Subscription(
+        organization_id=organization.id,
+        plan_id=plan.id,
+        status="active",
+        billing_interval="monthly",
+        currency="KES",
+        price_amount=0,
+        current_period_start=now,
+        current_period_end=period_end,
+        started_at=now,
+    )
+
+    db.add(subscription)
+
+    usage = OrganizationUsage(
+        organization_id=organization.id,
+        period_start=now.date(),
+        period_end=period_end.date(),
+    )
+
+    db.add(usage)
+
     document = Document(
         organization_id=organization.id,
         uploaded_by=user.id,
@@ -55,15 +108,15 @@ def db_context():
     )
 
     db.add(document)
-    db.flush()
-
     db.commit()
-
 
     yield {
         "db": db,
         "organization": organization,
         "document": document,
+        "plan": plan,
+        "subscription": subscription,
+        "usage": usage,
     }
 
     db.close()
@@ -100,6 +153,7 @@ def test_successful_document_ingestion(
     db = db_context["db"]
     document = db_context["document"]
     organization = db_context["organization"]
+    usage = db_context["usage"]
 
     monkeypatch.setattr(
         ingestion_service,
@@ -117,6 +171,7 @@ def test_successful_document_ingestion(
     assert result["status"] == "ready"
     assert result["total_pages"] == 2
     assert result["total_chunks"] == 2
+    assert usage.pages_processed == 2
 
     saved_chunks = (
         db.query(DocumentChunk)
@@ -134,9 +189,7 @@ def test_successful_document_ingestion(
     assert saved_chunks[0].page_number == 1
 
 
-def test_missing_document_is_rejected(
-    db_context,
-):
+def test_missing_document_is_rejected(db_context):
     db = db_context["db"]
     organization = db_context["organization"]
 
@@ -149,9 +202,7 @@ def test_missing_document_is_rejected(
         )
 
 
-def test_other_organization_cannot_ingest_document(
-    db_context,
-):
+def test_other_organization_cannot_ingest_document(db_context):
     db = db_context["db"]
     document = db_context["document"]
 
@@ -232,7 +283,9 @@ def test_oversized_pdf_fails_without_generating_embeddings(
         ingestion_service,
         "process_pdf",
         lambda path: (_ for _ in ()).throw(
-            ValueError("PDF exceeds the maximum allowed page count of 100 pages.")
+            ValueError(
+                "PDF exceeds the maximum allowed page count of 100 pages."
+            )
         ),
     )
 
@@ -271,3 +324,93 @@ def test_oversized_pdf_fails_without_generating_embeddings(
     )
 
     assert saved_chunks == []
+
+
+def test_page_quota_exceeded_without_generating_embeddings(
+    db_context,
+    monkeypatch,
+):
+    db = db_context["db"]
+    document = db_context["document"]
+    organization = db_context["organization"]
+    usage_id = db_context["usage"].id
+
+    # The PDF contains two pages, but the organization has room for one.
+    db_context["plan"].monthly_pages_processed = 1
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "process_pdf",
+        lambda path: fake_processed_pdf(),
+    )
+
+    class TrackingEmbeddingProvider:
+        dimensions = 384
+
+        def embed_documents(self, texts):
+            raise AssertionError(
+                "Embeddings must not run after page quota exhaustion."
+            )
+
+        def embed_query(self, text):
+            raise NotImplementedError
+
+    with pytest.raises(PageQuotaExceededError):
+        ingestion_service.ingest_document(
+            db=db,
+            document_id=document.id,
+            organization_id=organization.id,
+            embedding_provider=TrackingEmbeddingProvider(),
+        )
+
+    db.expire_all()
+
+    refreshed_document = db.get(Document, document.id)
+    refreshed_usage = db.get(OrganizationUsage, usage_id)
+
+    assert refreshed_document.status == "failed"
+    assert refreshed_usage.pages_processed == 0
+
+    saved_chunks = (
+        db.query(DocumentChunk)
+        .filter(
+            DocumentChunk.document_id == document.id,
+            DocumentChunk.organization_id == organization.id,
+        )
+        .all()
+    )
+
+    assert saved_chunks == []
+
+
+def test_unlimited_page_quota_allows_ingestion(
+    db_context,
+    monkeypatch,
+):
+    db = db_context["db"]
+    document = db_context["document"]
+    organization = db_context["organization"]
+    usage_id = db_context["usage"].id
+
+    db_context["plan"].monthly_pages_processed = None
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "process_pdf",
+        lambda path: fake_processed_pdf(),
+    )
+
+    result = ingestion_service.ingest_document(
+        db=db,
+        document_id=document.id,
+        organization_id=organization.id,
+        embedding_provider=FakeEmbeddingProvider(dimensions=384),
+    )
+
+    db.expire_all()
+
+    refreshed_usage = db.get(OrganizationUsage, usage_id)
+
+    assert result["status"] == "ready"
+    assert result["total_pages"] == 2
+    assert refreshed_usage.pages_processed == 2

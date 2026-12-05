@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 from uuid import uuid4
 
 from app.services.job_queue import retry_or_fail_job
+from app.services.subscription_usage import PageQuotaExceededError
 
 
 def make_job(attempts=1, max_attempts=3):
@@ -61,6 +62,7 @@ def test_failed_job_is_returned_to_pending_for_retry():
     assert job_record.last_error == "ValueError"
     assert before + timedelta(seconds=29) <= job_record.available_at
     assert job_record.available_at <= after + timedelta(seconds=31)
+
     db.commit.assert_called_once()
 
 
@@ -87,7 +89,9 @@ def test_retry_delay_increases_with_attempt_number():
         expected = before + timedelta(seconds=expected_delay)
 
         assert job_record.status == "pending"
-        assert abs((job_record.available_at - expected).total_seconds()) < 2
+        assert abs(
+            (job_record.available_at - expected).total_seconds()
+        ) < 2
 
 
 def test_worker_cannot_retry_job_after_lease_ownership_is_lost():
@@ -130,3 +134,32 @@ def test_retry_state_clears_previous_lock_information():
     assert job_record.status == "pending"
     assert job_record.locked_at is None
     assert job_record.locked_by is None
+
+
+def test_page_quota_failure_is_not_retried():
+    job_record = make_job(attempts=1, max_attempts=3)
+    session_factory, db = make_session(job_record)
+
+    result = retry_or_fail_job(
+        session_factory=session_factory,
+        job={
+            "id": job_record.id,
+            "document_id": job_record.document_id,
+            "organization_id": job_record.organization_id,
+            "attempts": 1,
+            "max_attempts": 3,
+        },
+        worker_id="worker-test",
+        error=PageQuotaExceededError(
+            "Your organization has insufficient remaining pages."
+        ),
+    )
+
+    assert result is True
+    assert job_record.status == "failed"
+    assert job_record.finished_at is not None
+    assert job_record.locked_at is None
+    assert job_record.locked_by is None
+    assert job_record.last_error == "PageQuotaExceededError"
+
+    db.commit.assert_called_once()

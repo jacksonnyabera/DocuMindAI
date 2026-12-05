@@ -1,5 +1,6 @@
 import logging
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import (
@@ -11,7 +12,6 @@ from fastapi import (
     UploadFile,
     status,
 )
-from datetime import datetime, timezone
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -21,18 +21,23 @@ from app.db.session import get_db
 from app.embeddings.provider import get_embedding_provider
 from app.models.document import Document
 from app.models.document_job import DocumentJob
-from app.models.user import User
-from app.schemas.document import DocumentResponse
-from app.services.ingestion_service import ingest_document
 from app.models.organization import Organization
 from app.models.organization_storage import OrganizationStorage
 from app.models.subscription import Subscription
 from app.models.subscription_plan import SubscriptionPlan
+from app.models.user import User
+from app.schemas.document import DocumentResponse
+from app.services.ingestion_service import ingest_document
+from app.services.subscription_usage import (
+    PageQuotaExceededError,
+    SubscriptionUnavailableError,
+)
 
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
 logger = logging.getLogger("documind.documents")
 logger.setLevel(logging.INFO)
+
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
@@ -52,6 +57,7 @@ def safe_filename(filename: str | None) -> str:
         )
 
     return name[:255]
+
 
 def get_organization_quota(
     db: Session,
@@ -89,7 +95,10 @@ def get_organization_quota(
     return subscription
 
 
-def _document_response(document: Document, job: DocumentJob | None):
+def _document_response(
+    document: Document,
+    job: DocumentJob | None,
+):
     """Build a response without exposing internal storage or worker errors."""
 
     return {
@@ -171,6 +180,7 @@ def get_document(
     document, job = row
     return _document_response(document, job)
 
+
 @router.delete("/{document_id}")
 def delete_document(
     document_id: uuid.UUID,
@@ -243,10 +253,12 @@ def delete_document(
 
     except Exception:
         db.rollback()
+
         logger.exception(
             "Database deletion failed for document %s.",
             document_id,
         )
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not delete the document.",
@@ -263,14 +275,17 @@ def delete_document(
 
     try:
         file_path.relative_to(storage_root)
+
     except ValueError:
         logger.error(
             "Refusing to delete document file outside storage directory: %s",
             file_path,
         )
+
     else:
         try:
             file_path.unlink(missing_ok=True)
+
         except OSError:
             logger.exception(
                 "Document %s was deleted from the database, "
@@ -283,6 +298,7 @@ def delete_document(
         "message": "Document deleted successfully.",
         "document_id": str(document_id),
     }
+
 
 @router.post(
     "/upload",
@@ -309,6 +325,7 @@ def upload_document(
     organization_dir = (
         Path(settings.storage_dir) / str(organization_id)
     )
+
     storage_path = organization_dir / f"{document_id}.pdf"
 
     total_bytes = 0
@@ -457,10 +474,12 @@ def upload_document(
     except Exception:
         db.rollback()
         storage_path.unlink(missing_ok=True)
+
         logger.exception(
             "Failed to upload document for organization %s.",
             organization_id,
         )
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not save the uploaded document.",
@@ -484,6 +503,18 @@ def process_uploaded_document(
             document_id=document_id,
             organization_id=current_user.organization_id,
             embedding_provider=get_embedding_provider(),
+        )
+
+    except PageQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        )
+
+    except SubscriptionUnavailableError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An active subscription is required to process documents.",
         )
 
     except LookupError:

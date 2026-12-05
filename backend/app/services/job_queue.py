@@ -1,13 +1,14 @@
 import logging
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
-import uuid
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.document import Document
 from app.models.document_job import DocumentJob
+from app.services.subscription_usage import PageQuotaExceededError
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +18,14 @@ BASE_RETRY_DELAY_SECONDS = 30
 MAX_RETRY_DELAY_SECONDS = 3600
 
 
-def _accumulate_attempt_duration(job: DocumentJob, finished_at: datetime) -> None:
+def _accumulate_attempt_duration(
+    job: DocumentJob,
+    finished_at: datetime,
+) -> None:
     """Accumulate execution time for the current attempt, excluding queue wait."""
+
     started_at = getattr(job, "attempt_started_at", None)
+
     if started_at is None:
         return
 
@@ -27,9 +33,11 @@ def _accumulate_attempt_duration(job: DocumentJob, finished_at: datetime) -> Non
         0,
         int((finished_at - started_at).total_seconds() * 1000),
     )
+
     job.processing_duration_ms = (
         getattr(job, "processing_duration_ms", 0) + elapsed_ms
     )
+
     job.attempt_started_at = None
 
 
@@ -66,6 +74,7 @@ def claim_next_job(
 
         for expired in exhausted:
             _accumulate_attempt_duration(expired, now)
+
             expired.finished_at = now
             expired.status = "failed"
             expired.locked_at = None
@@ -161,7 +170,9 @@ def mark_job_completed(
             return False
 
         now = datetime.now(timezone.utc)
+
         _accumulate_attempt_duration(job, now)
+
         job.status = "completed"
         job.finished_at = now
         job.locked_at = None
@@ -179,7 +190,7 @@ def retry_or_fail_job(
     worker_id: str,
     error: Exception,
 ) -> bool:
-    """Schedule a retry with bounded exponential backoff."""
+    """Schedule a retry or permanently fail a non-retryable job."""
 
     now = datetime.now(timezone.utc)
 
@@ -196,11 +207,13 @@ def retry_or_fail_job(
 
         if record is None:
             db.rollback()
+
             logger.warning(
                 "Worker %s no longer owns job %s.",
                 worker_id,
                 job["id"],
             )
+
             return False
 
         _accumulate_attempt_duration(record, now)
@@ -212,7 +225,13 @@ def retry_or_fail_job(
         record.locked_by = None
         record.updated_at = now
 
-        if record.attempts >= record.max_attempts:
+        # Page quota exhaustion is permanent for this processing attempt.
+        # Retrying the same PDF without a quota reset or plan change
+        # would waste worker resources.
+        if (
+            isinstance(error, PageQuotaExceededError)
+            or record.attempts >= record.max_attempts
+        ):
             record.status = "failed"
             record.finished_at = now
 
@@ -225,11 +244,13 @@ def retry_or_fail_job(
 
             if document is not None and document.status != "ready":
                 document.status = "failed"
+
         else:
             delay = min(
                 BASE_RETRY_DELAY_SECONDS * (2 ** (record.attempts - 1)),
                 MAX_RETRY_DELAY_SECONDS,
             )
+
             record.status = "pending"
             record.finished_at = None
             record.available_at = now + timedelta(seconds=delay)
