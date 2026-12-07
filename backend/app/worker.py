@@ -16,12 +16,35 @@ from app.services.job_queue import (
     mark_job_completed,
     retry_or_fail_job,
 )
+from app.services.subscription_lifecycle import expire_due_subscriptions
 from app.services.worker_registry import WorkerProcessHeartbeat
 
 logger = logging.getLogger("documind.worker")
 
 POLL_INTERVAL_SECONDS = 2
 ERROR_BACKOFF_SECONDS = 5
+SUBSCRIPTION_MAINTENANCE_INTERVAL_SECONDS = 60
+
+
+def run_subscription_maintenance(session_factory) -> int:
+    """Expire subscriptions whose scheduled cancellation period has ended."""
+
+    with session_factory() as db:
+        try:
+            expired_count = expire_due_subscriptions(db)
+            db.commit()
+
+            if expired_count:
+                logger.info(
+                    "Expired %s subscription(s) after scheduled cancellation.",
+                    expired_count,
+                )
+
+            return expired_count
+
+        except Exception:
+            db.rollback()
+            raise
 
 
 def process_one_job(
@@ -127,6 +150,9 @@ def main() -> None:
 
     configure_logging()
     session_factory = get_session_factory()
+    last_subscription_maintenance = (
+        time.monotonic() - SUBSCRIPTION_MAINTENANCE_INTERVAL_SECONDS
+    )
 
     with WorkerProcessHeartbeat(
         session_factory=session_factory,
@@ -137,6 +163,21 @@ def main() -> None:
         try:
             while True:
                 try:
+                    now = time.monotonic()
+
+                    if (
+                        now - last_subscription_maintenance
+                        >= SUBSCRIPTION_MAINTENANCE_INTERVAL_SECONDS
+                    ):
+                        last_subscription_maintenance = now
+
+                        try:
+                            run_subscription_maintenance(session_factory)
+                        except Exception:
+                            logger.exception(
+                                "Subscription lifecycle maintenance failed."
+                            )
+
                     claimed = process_one_job(
                         worker_id,
                         worker_heartbeat,
