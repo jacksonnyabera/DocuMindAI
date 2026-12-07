@@ -15,6 +15,7 @@ from app.core.logging_config import configure_logging
 from app.db.session import get_session_factory
 from app.services.health_monitor import get_health_snapshot
 from app.api.routes import subscriptions
+from app.api.routes.payments import router as payments_router
 
 configure_logging()
 
@@ -37,6 +38,7 @@ app.include_router(search_router)
 app.include_router(chat_router)
 app.include_router(admin_router)
 app.include_router(subscriptions.router)
+app.include_router(payments_router)
 
 @app.get("/health")
 def health_check():
