@@ -263,3 +263,86 @@ def test_subscription_routes_require_authentication():
 
     assert current_response.status_code == 401
     assert usage_response.status_code == 401
+
+def test_owner_can_cancel_subscription_at_period_end(
+    subscription_api_context,
+):
+    client = subscription_api_context["client"]
+    subscription = subscription_api_context["subscription"]
+
+    original_period_end = subscription.current_period_end
+
+    response = client.post("/subscriptions/cancel")
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["cancel_at_period_end"] is True
+    assert data["status"] == "active"
+    returned_period_end = datetime.fromisoformat(
+        data["current_period_end"].replace("Z", "+00:00")
+    )
+
+    assert returned_period_end == original_period_end
+
+    subscription_api_context["db"].refresh(subscription)
+
+    assert subscription.cancel_at_period_end is True
+    assert subscription.status == "active"
+    assert subscription.ended_at is None
+
+
+def test_member_cannot_cancel_subscription(
+    subscription_api_context,
+):
+    user = subscription_api_context["user"]
+    subscription = subscription_api_context["subscription"]
+
+    user.role = "member"
+    subscription_api_context["db"].commit()
+
+    response = subscription_api_context["client"].post(
+        "/subscriptions/cancel"
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Only organization owners can cancel subscriptions."
+    )
+
+    subscription_api_context["db"].refresh(subscription)
+    assert subscription.cancel_at_period_end is False
+
+
+def test_repeated_cancellation_is_idempotent(
+    subscription_api_context,
+):
+    client = subscription_api_context["client"]
+
+    first_response = client.post("/subscriptions/cancel")
+    second_response = client.post("/subscriptions/cancel")
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+    assert first_response.json()["cancel_at_period_end"] is True
+    assert second_response.json()["cancel_at_period_end"] is True
+
+
+def test_cancellation_rejects_missing_subscription(
+    subscription_api_context,
+):
+    db = subscription_api_context["db"]
+    subscription = subscription_api_context["subscription"]
+
+    db.delete(subscription)
+    db.commit()
+
+    response = subscription_api_context["client"].post(
+        "/subscriptions/cancel"
+    )
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "An active subscription is not available."
+    )

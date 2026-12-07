@@ -22,6 +22,20 @@ router = APIRouter(
 )
 
 
+def _build_subscription_response(subscription, plan):
+    return {
+        "id": subscription.id,
+        "status": subscription.status,
+        "billing_interval": subscription.billing_interval,
+        "currency": subscription.currency,
+        "price_amount": subscription.price_amount,
+        "current_period_start": subscription.current_period_start,
+        "current_period_end": subscription.current_period_end,
+        "cancel_at_period_end": subscription.cancel_at_period_end,
+        "plan": plan,
+    }
+
+
 @router.get(
     "/current",
     response_model=CurrentSubscriptionResponse,
@@ -36,17 +50,7 @@ def get_current_subscription(
             current_user.organization_id,
         )
 
-        response = {
-            "id": subscription.id,
-            "status": subscription.status,
-            "billing_interval": subscription.billing_interval,
-            "currency": subscription.currency,
-            "price_amount": subscription.price_amount,
-            "current_period_start": subscription.current_period_start,
-            "current_period_end": subscription.current_period_end,
-            "cancel_at_period_end": subscription.cancel_at_period_end,
-            "plan": plan,
-        }
+        response = _build_subscription_response(subscription, plan)
 
         db.commit()
         return response
@@ -103,6 +107,41 @@ def get_subscription_usage(
             "storage_used_bytes": storage.used_bytes,
             "max_storage_bytes_limit": plan.max_storage_bytes,
         }
+
+        db.commit()
+        return response
+
+    except SubscriptionUnavailableError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="An active subscription is not available.",
+        )
+
+
+@router.post(
+    "/cancel",
+    response_model=CurrentSubscriptionResponse,
+)
+def cancel_subscription(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization owners can cancel subscriptions.",
+        )
+
+    try:
+        subscription, plan, _usage = get_current_subscription_usage(
+            db,
+            current_user.organization_id,
+        )
+
+        subscription.cancel_at_period_end = True
+
+        response = _build_subscription_response(subscription, plan)
 
         db.commit()
         return response
