@@ -8,6 +8,7 @@ from app.models.subscription_plan import SubscriptionPlan
 from app.models.subscription import Subscription
 from app.models.organization_usage import OrganizationUsage
 from app.models.organization_storage import OrganizationStorage
+from app.models.payment import Payment
 
 __all__ = [
     "Organization",
@@ -20,4 +21,5 @@ __all__ = [
     "Subscription",
     "OrganizationUsage",
     "OrganizationStorage",
+    "payment",
 ]
