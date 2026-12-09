@@ -1,11 +1,9 @@
-from uuid import UUID
-
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.session import get_db
 from app.models.payment import Payment
 from app.models.user import User
@@ -13,19 +11,27 @@ from app.schemas.payment import (
     PaymentInitiationRequest,
     PaymentInitiationResponse,
 )
+from app.services.mpesa_oauth import (
+    MpesaOAuthClient,
+    MpesaOAuthConfigurationError,
+)
+from app.services.mpesa_payment_service import (
+    MpesaPaymentAlreadyInProgressError,
+    MpesaPaymentInitiationError,
+    initiate_mpesa_payment,
+)
+from app.services.mpesa_stk import (
+    MpesaSTKClient,
+    MpesaSTKConfigurationError,
+)
 from app.services.payment_service import (
     PaymentAuthorizationError,
     PaymentConfigurationError,
     PaymentIdempotencyConflictError,
     PaymentPlanUnavailableError,
-    create_pending_payment,
 )
 
-
-router = APIRouter(
-    prefix="/payments",
-    tags=["Payments"],
-)
+router = APIRouter(prefix="/payments", tags=["Payments"])
 
 
 def _payment_response(payment: Payment) -> dict:
@@ -38,38 +44,34 @@ def _payment_response(payment: Payment) -> dict:
         "currency": payment.currency,
         "amount": payment.amount,
         "created_at": payment.created_at,
+        "checkout_request_id": payment.checkout_request_id,
+        "merchant_request_id": payment.merchant_request_id,
     }
-
-
-def _is_idempotency_unique_violation(exc: IntegrityError) -> bool:
-    """Return True only for the payment idempotency unique constraint."""
-
-    diagnostic = getattr(exc.orig, "diag", None)
-
-    if (
-        getattr(diagnostic, "constraint_name", None)
-        == "uq_payments_organization_idempotency_key"
-    ):
-        return True
-
-    # SQLite compatibility for tests.
-    return (
-        "UNIQUE constraint failed: "
-        "payments.organization_id, payments.idempotency_key"
-    ) in str(exc.orig)
 
 
 def _find_existing_payment(
     db: Session,
-    organization_id: UUID,
+    organization_id,
     idempotency_key: str,
-) -> Payment | None:
+):
     return db.scalar(
         select(Payment).where(
             Payment.organization_id == organization_id,
             Payment.idempotency_key == idempotency_key,
         )
     )
+
+
+def _create_stk_client() -> tuple[MpesaOAuthClient, MpesaSTKClient]:
+    oauth_client = MpesaOAuthClient()
+
+    try:
+        stk_client = MpesaSTKClient(oauth_client=oauth_client)
+    except Exception:
+        oauth_client.close()
+        raise
+
+    return oauth_client, stk_client
 
 
 @router.post(
@@ -88,19 +90,29 @@ def initiate_payment(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    if not settings.mpesa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="M-Pesa payments are currently unavailable.",
+        )
+
+    oauth_client = None
+    stk_client = None
+
     try:
-        payment = create_pending_payment(
+        oauth_client, stk_client = _create_stk_client()
+
+        payment = initiate_mpesa_payment(
             db,
             current_user=current_user,
             plan_id=payload.plan_id,
             billing_interval=payload.billing_interval,
             idempotency_key=idempotency_key,
+            phone_number=payload.phone_number,
+            stk_client=stk_client,
         )
 
-        response = _payment_response(payment)
-        db.commit()
-
-        return response
+        return _payment_response(payment)
 
     except PaymentAuthorizationError as exc:
         db.rollback()
@@ -123,6 +135,16 @@ def initiate_payment(
             detail=str(exc),
         ) from exc
 
+    except (
+        MpesaOAuthConfigurationError,
+        MpesaSTKConfigurationError,
+    ) as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="M-Pesa payment configuration is unavailable.",
+        ) from exc
+
     except PaymentIdempotencyConflictError as exc:
         db.rollback()
         raise HTTPException(
@@ -130,31 +152,35 @@ def initiate_payment(
             detail=str(exc),
         ) from exc
 
-    except IntegrityError as exc:
-        db.rollback()
+    except MpesaPaymentAlreadyInProgressError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
 
-        if not _is_idempotency_unique_violation(exc):
-            raise
-
-        existing_payment = _find_existing_payment(
+    except MpesaPaymentInitiationError as exc:
+        payment = _find_existing_payment(
             db,
             current_user.organization_id,
             idempotency_key.strip(),
         )
 
-        if existing_payment is not None:
-            same_intent = (
-                existing_payment.plan_id == payload.plan_id
-                and existing_payment.billing_interval == payload.billing_interval
-                and existing_payment.provider == "mpesa"
-            )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "message": (
+                    "The M-Pesa request outcome is uncertain. "
+                    "Do not initiate another payment. Check this payment "
+                    "before attempting another request."
+                ),
+                "payment_id": str(payment.id) if payment else None,
+                "status": payment.status if payment else "unknown",
+            },
+        ) from exc
 
-            if same_intent:
-                return _payment_response(existing_payment)
+    finally:
+        if stk_client is not None:
+            stk_client.close()
 
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="This idempotency key has already been used for another payment.",
-            ) from exc
-
-        raise
+        if oauth_client is not None:
+            oauth_client.close()

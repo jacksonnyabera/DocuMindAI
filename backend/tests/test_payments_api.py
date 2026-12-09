@@ -1,21 +1,25 @@
-
 import uuid
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
+from app.core.config import settings
 from app.db.session import get_db, get_engine
 from app.main import app
 from app.models.organization import Organization
 from app.models.payment import Payment
 from app.models.subscription_plan import SubscriptionPlan
 from app.models.user import User
+from app.services.mpesa_stk import MpesaSTKResult
 
 
 @pytest.fixture
-def payment_api_context():
+def payment_api_context(monkeypatch):
+    monkeypatch.setattr(settings, "mpesa_enabled", True)
+
     engine = get_engine()
     connection = engine.connect()
     transaction = connection.begin()
@@ -54,6 +58,21 @@ def payment_api_context():
     db.add_all([plan, user])
     db.commit()
 
+    oauth_client = Mock()
+    stk_client = Mock()
+    stk_client.initiate_stk_push.return_value = MpesaSTKResult(
+        merchant_request_id="merchant-test-123",
+        checkout_request_id="checkout-test-456",
+        response_code="0",
+        response_description="Accepted",
+        customer_message="Request accepted",
+    )
+
+    monkeypatch.setattr(
+        "app.api.routes.payments._create_stk_client",
+        lambda: (oauth_client, stk_client),
+    )
+
     def override_get_db():
         yield db
 
@@ -68,6 +87,8 @@ def payment_api_context():
         "user": user,
         "organization": organization,
         "plan": plan,
+        "oauth_client": oauth_client,
+        "stk_client": stk_client,
     }
 
     app.dependency_overrides.clear()
@@ -76,13 +97,20 @@ def payment_api_context():
     connection.close()
 
 
-def initiate(client, plan_id, key="payment-api-key-001", interval="monthly"):
+def initiate(
+    client,
+    plan_id,
+    key="payment-api-key-001",
+    interval="monthly",
+    phone="0712345678",
+):
     return client.post(
         "/payments/initiate",
         headers={"Idempotency-Key": key},
         json={
             "plan_id": str(plan_id),
             "billing_interval": interval,
+            "phone_number": phone,
         },
     )
 
@@ -105,6 +133,8 @@ def test_owner_can_initiate_monthly_payment(payment_api_context):
     assert data["billing_interval"] == "monthly"
     assert data["currency"] == "KES"
     assert data["amount"] == 150000
+    assert data["checkout_request_id"] == "checkout-test-456"
+    assert data["merchant_request_id"] == "merchant-test-123"
 
     payment = context["db"].query(Payment).filter_by(
         id=data["id"]
@@ -113,6 +143,13 @@ def test_owner_can_initiate_monthly_payment(payment_api_context):
     assert payment.organization_id == context["organization"].id
     assert payment.subscription_id is None
     assert payment.status == "pending"
+
+    context["stk_client"].initiate_stk_push.assert_called_once_with(
+        phone_number="254712345678",
+        amount=150000,
+        account_reference=f"DM{payment.id.hex[:10].upper()}",
+        transaction_description="Subscription",
+    )
 
 
 def test_owner_can_initiate_annual_payment(payment_api_context):
@@ -142,6 +179,7 @@ def test_member_cannot_initiate_payment(payment_api_context):
 
     assert response.status_code == 403
     assert context["db"].query(Payment).count() == 0
+    context["stk_client"].initiate_stk_push.assert_not_called()
 
 
 def test_missing_plan_returns_404(payment_api_context):
@@ -198,8 +236,13 @@ def test_repeated_request_returns_existing_payment(payment_api_context):
     assert second_response.status_code == 201
 
     assert first_response.json()["id"] == second_response.json()["id"]
+    assert (
+        first_response.json()["checkout_request_id"]
+        == second_response.json()["checkout_request_id"]
+    )
 
     assert context["db"].query(Payment).count() == 1
+    context["stk_client"].initiate_stk_push.assert_called_once()
 
 
 def test_reusing_key_for_another_plan_returns_409(payment_api_context):
@@ -236,8 +279,8 @@ def test_reusing_key_for_another_plan_returns_409(payment_api_context):
 
     assert first_response.status_code == 201
     assert second_response.status_code == 409
-
     assert db.query(Payment).count() == 1
+    context["stk_client"].initiate_stk_push.assert_called_once()
 
 
 def test_missing_idempotency_key_returns_422(payment_api_context):
@@ -248,11 +291,105 @@ def test_missing_idempotency_key_returns_422(payment_api_context):
         json={
             "plan_id": str(context["plan"].id),
             "billing_interval": "monthly",
+            "phone_number": "0712345678",
         },
     )
 
     assert response.status_code == 422
     assert context["db"].query(Payment).count() == 0
+
+
+@pytest.mark.parametrize(
+    "phone",
+    [
+        "",
+        "123456789",
+        "070000000",
+        "+1 555 123 4567",
+    ],
+)
+def test_invalid_phone_number_returns_422(payment_api_context, phone):
+    context = payment_api_context
+
+    response = initiate(
+        context["client"],
+        context["plan"].id,
+        phone=phone,
+    )
+
+    assert response.status_code == 422
+    assert context["db"].query(Payment).count() == 0
+    context["stk_client"].initiate_stk_push.assert_not_called()
+
+
+def test_provider_uncertain_outcome_returns_503_and_keeps_payment_pending(
+    payment_api_context,
+):
+    context = payment_api_context
+    context["stk_client"].initiate_stk_push.side_effect = (
+        __import__(
+            "app.services.mpesa_stk",
+            fromlist=["MpesaSTKProviderError"],
+        ).MpesaSTKProviderError("Provider timeout")
+    )
+
+    response = initiate(
+        context["client"],
+        context["plan"].id,
+        key="uncertain-payment-key",
+    )
+
+    assert response.status_code == 503
+    data = response.json()["detail"]
+    assert data["status"] == "pending"
+    assert data["payment_id"]
+
+    payment = context["db"].query(Payment).filter_by(
+        id=uuid.UUID(data["payment_id"])
+    ).one()
+
+    assert payment.status == "pending"
+    assert payment.failure_reason is not None
+
+
+def test_uncertain_payment_is_not_submitted_again(payment_api_context):
+    context = payment_api_context
+    context["stk_client"].initiate_stk_push.side_effect = (
+        __import__(
+            "app.services.mpesa_stk",
+            fromlist=["MpesaSTKProviderError"],
+        ).MpesaSTKProviderError("Provider timeout")
+    )
+
+    first_response = initiate(
+        context["client"],
+        context["plan"].id,
+        key="uncertain-repeat-key",
+    )
+
+    second_response = initiate(
+        context["client"],
+        context["plan"].id,
+        key="uncertain-repeat-key",
+    )
+
+    assert first_response.status_code == 503
+    assert second_response.status_code == 409
+    context["stk_client"].initiate_stk_push.assert_called_once()
+
+
+def test_disabled_mpesa_returns_503(payment_api_context, monkeypatch):
+    context = payment_api_context
+    monkeypatch.setattr(settings, "mpesa_enabled", False)
+
+    response = initiate(
+        context["client"],
+        context["plan"].id,
+    )
+
+    assert response.status_code == 503
+    assert context["db"].query(Payment).count() == 0
+    context["stk_client"].initiate_stk_push.assert_not_called()
 
 
 def test_unauthenticated_user_cannot_initiate_payment():
@@ -264,7 +401,10 @@ def test_unauthenticated_user_cannot_initiate_payment():
         json={
             "plan_id": str(uuid.uuid4()),
             "billing_interval": "monthly",
+            "phone_number": "0712345678",
         },
     )
 
     assert response.status_code == 401
+
+
