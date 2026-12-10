@@ -307,3 +307,165 @@ def test_oauth_failure_prevents_stk_request():
             )
     finally:
         http_client.close()
+
+def test_stk_query_returns_successful_transaction_result():
+    captured = {}
+
+    def handler(request):
+        import json
+
+        captured["url"] = str(request.url)
+        captured["headers"] = request.headers
+        captured["payload"] = json.loads(request.read())
+
+        return httpx.Response(
+            200,
+            json={
+                "ResponseCode": "0",
+                "ResponseDescription": "The service request has been accepted successfully",
+                "MerchantRequestID": "merchant-request-123",
+                "CheckoutRequestID": "checkout-request-456",
+                "ResultCode": "0",
+                "ResultDesc": "The service request is processed successfully.",
+            },
+        )
+
+    client, http_client, oauth = create_stk_client(handler)
+
+    try:
+        result = client.query_stk_push_status(
+            checkout_request_id="checkout-request-456"
+        )
+
+        assert result.checkout_request_id == "checkout-request-456"
+        assert result.result_code == "0"
+        assert result.is_successful is True
+        assert result.is_pending is False
+        assert captured["url"] == (
+            "https://sandbox.safaricom.co.ke"
+            "/mpesa/stkpushquery/v1/query"
+        )
+        assert captured["headers"]["Authorization"] == (
+            "Bearer test-access-token"
+        )
+        assert captured["payload"]["BusinessShortCode"] == "174379"
+        assert captured["payload"]["CheckoutRequestID"] == (
+            "checkout-request-456"
+        )
+        assert captured["payload"]["Timestamp"] == "20261209103015"
+        assert captured["payload"]["Password"]
+
+        oauth.get_access_token.assert_called_once()
+    finally:
+        http_client.close()
+
+
+def test_stk_query_without_result_code_remains_pending():
+    client, http_client, _ = create_stk_client(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "ResponseCode": "0",
+                "ResponseDescription": "Request accepted",
+                "CheckoutRequestID": "checkout-request-456",
+            },
+        )
+    )
+
+    try:
+        result = client.query_stk_push_status(
+            checkout_request_id="checkout-request-456"
+        )
+
+        assert result.result_code is None
+        assert result.is_pending is True
+        assert result.is_successful is False
+    finally:
+        http_client.close()
+
+
+def test_stk_query_failed_transaction_is_not_successful():
+    client, http_client, _ = create_stk_client(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "ResponseCode": "0",
+                "CheckoutRequestID": "checkout-request-456",
+                "ResultCode": "1032",
+                "ResultDesc": "Request cancelled by user.",
+            },
+        )
+    )
+
+    try:
+        result = client.query_stk_push_status(
+            checkout_request_id="checkout-request-456"
+        )
+
+        assert result.result_code == "1032"
+        assert result.is_successful is False
+        assert result.is_pending is False
+    finally:
+        http_client.close()
+
+
+@pytest.mark.parametrize("checkout_request_id", ["", " ", None, 123])
+def test_stk_query_rejects_invalid_checkout_request_id(
+    checkout_request_id,
+):
+    client, http_client, oauth = create_stk_client(
+        lambda request: pytest.fail(
+            "Daraja must not be called with an invalid checkout ID"
+        )
+    )
+
+    try:
+        with pytest.raises(MpesaSTKValidationError):
+            client.query_stk_push_status(
+                checkout_request_id=checkout_request_id
+            )
+
+        oauth.get_access_token.assert_not_called()
+    finally:
+        http_client.close()
+
+
+def test_stk_query_rejects_nonzero_response_code():
+    client, http_client, _ = create_stk_client(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "ResponseCode": "1",
+                "ResponseDescription": "Query rejected",
+            },
+        )
+    )
+
+    try:
+        with pytest.raises(MpesaSTKProviderError):
+            client.query_stk_push_status(
+                checkout_request_id="checkout-request-456"
+            )
+    finally:
+        http_client.close()
+
+
+def test_stk_query_rejects_mismatched_checkout_request_id():
+    client, http_client, _ = create_stk_client(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "ResponseCode": "0",
+                "CheckoutRequestID": "another-checkout-request",
+                "ResultCode": "0",
+            },
+        )
+    )
+
+    try:
+        with pytest.raises(MpesaSTKProviderError):
+            client.query_stk_push_status(
+                checkout_request_id="checkout-request-456"
+            )
+    finally:
+        http_client.close()

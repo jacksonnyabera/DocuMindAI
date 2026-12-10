@@ -42,11 +42,30 @@ class MpesaSTKResult:
     response_description: str
     customer_message: str | None = None
 
+@dataclass(frozen=True, slots=True)
+class MpesaSTKQueryResult:
+    """Transaction status returned by a Daraja STK Query."""
+
+    checkout_request_id: str
+    response_code: str
+    response_description: str
+    result_code: str | None
+    result_description: str | None
+    merchant_request_id: str | None = None
+
+    @property
+    def is_successful(self) -> bool:
+        return self.result_code == "0"
+
+    @property
+    def is_pending(self) -> bool:
+        return self.result_code is None
 
 class MpesaSTKClient:
     """Submit M-Pesa STK Push requests through Safaricom Daraja."""
 
     STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
+    STK_QUERY_PATH = "/mpesa/stkpushquery/v1/query"
     TRANSACTION_TYPE = "CustomerPayBillOnline"
     BASE_URLS = {
         "sandbox": "https://sandbox.safaricom.co.ke",
@@ -132,6 +151,10 @@ class MpesaSTKClient:
     @property
     def endpoint_url(self) -> str:
         return f"{self.BASE_URLS[self.environment]}{self.STK_PUSH_PATH}"
+
+    @property
+    def query_endpoint_url(self) -> str:
+        return f"{self.BASE_URLS[self.environment]}{self.STK_QUERY_PATH}"
 
     @staticmethod
     def normalize_phone_number(phone_number: str) -> str:
@@ -304,6 +327,138 @@ class MpesaSTKClient:
                 if response_data.get("CustomerMessage") is not None
                 else None
             ),
+        )
+
+    
+    def query_stk_push_status(
+        self,
+        *,
+        checkout_request_id: str,
+    ) -> MpesaSTKQueryResult:
+        """Query Daraja for the status of an existing STK Push."""
+
+        if (
+            not isinstance(checkout_request_id, str)
+            or not checkout_request_id.strip()
+        ):
+            raise MpesaSTKValidationError(
+                "A valid CheckoutRequestID is required."
+            )
+
+        if self._oauth_client is None:
+            raise MpesaSTKConfigurationError(
+                "An M-Pesa OAuth client must be provided."
+            )
+
+        timestamp = self._generate_timestamp()
+        password = self._generate_password(timestamp)
+
+        try:
+            access_token = self._oauth_client.get_access_token()
+        except MpesaOAuthError:
+            raise
+
+        payload = {
+            "BusinessShortCode": self.shortcode,
+            "Password": password,
+            "Timestamp": timestamp,
+            "CheckoutRequestID": checkout_request_id.strip(),
+        }
+
+        try:
+            response = self._http_client.post(
+                self.query_endpoint_url,
+                json=payload,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                timeout=self.timeout,
+            )
+        except httpx.TimeoutException as exc:
+            raise MpesaSTKProviderError(
+                "Daraja STK Query request timed out."
+            ) from exc
+        except httpx.RequestError as exc:
+            raise MpesaSTKProviderError(
+                "Could not connect to Daraja STK Query."
+            ) from exc
+
+        if response.status_code in {401, 403}:
+            raise MpesaSTKAuthenticationError(
+                "Daraja rejected the STK Query authentication."
+            )
+
+        if response.status_code >= 500:
+            raise MpesaSTKProviderError(
+                "Daraja STK Query is temporarily unavailable."
+            )
+
+        if response.is_error:
+            raise MpesaSTKProviderError(
+                "Daraja rejected the STK Query request."
+            )
+
+        try:
+            response_data: Any = response.json()
+        except ValueError as exc:
+            raise MpesaSTKProviderError(
+                "Daraja returned invalid STK Query JSON."
+            ) from exc
+
+        if not isinstance(response_data, dict):
+            raise MpesaSTKProviderError(
+                "Daraja returned an invalid STK Query response."
+            )
+
+        response_code = str(response_data.get("ResponseCode", ""))
+
+        if response_code != "0":
+            raise MpesaSTKProviderError(
+                "Daraja did not accept the STK Query request."
+            )
+
+        returned_checkout_id = response_data.get("CheckoutRequestID")
+
+        if (
+            returned_checkout_id is not None
+            and returned_checkout_id != checkout_request_id.strip()
+        ):
+            raise MpesaSTKProviderError(
+                "Daraja returned a mismatched CheckoutRequestID."
+            )
+
+        result_code_value = response_data.get("ResultCode")
+        result_code = (
+            str(result_code_value)
+            if result_code_value is not None
+            else None
+        )
+
+        result_description_value = response_data.get("ResultDesc")
+        result_description = (
+            str(result_description_value)
+            if result_description_value is not None
+            else None
+        )
+
+        merchant_request_id_value = response_data.get("MerchantRequestID")
+        merchant_request_id = (
+            str(merchant_request_id_value)
+            if merchant_request_id_value is not None
+            else None
+        )
+
+        return MpesaSTKQueryResult(
+            checkout_request_id=checkout_request_id.strip(),
+            response_code=response_code,
+            response_description=str(
+                response_data.get("ResponseDescription", "")
+            ),
+            result_code=result_code,
+            result_description=result_description,
+            merchant_request_id=merchant_request_id,
         )
 
     def close(self) -> None:
