@@ -30,12 +30,21 @@ from app.services.payment_service import (
     PaymentIdempotencyConflictError,
     PaymentPlanUnavailableError,
 )
-from app.schemas.mpesa_callback import MpesaCallbackRequest
+from app.schemas.mpesa_callback import (
+    MpesaCallbackRequest,
+    MpesaTransactionStatusCallbackRequest,
+)
 from app.services.mpesa_callback_service import (
     MpesaCallbackConflictError,
     MpesaCallbackMismatchError,
     MpesaCallbackPaymentNotFoundError,
     process_mpesa_callback,
+)
+from app.services.mpesa_transaction_status_callback_service import (
+    MpesaTransactionStatusCallbackConflictError,
+    MpesaTransactionStatusCallbackMismatchError,
+    MpesaTransactionStatusCheckNotFoundError,
+    process_mpesa_transaction_status_callback,
 )
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
@@ -217,6 +226,44 @@ def mpesa_callback(
         ) from exc
 
     except MpesaCallbackConflictError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "ResultCode": 0,
+        "ResultDesc": "Accepted",
+    }
+
+
+@router.post("/mpesa/transaction-status/callback")
+def mpesa_transaction_status_callback(
+    payload: MpesaTransactionStatusCallbackRequest,
+    db: Session = Depends(get_db),
+):
+    try:
+        process_mpesa_transaction_status_callback(
+            db,
+            payload.result,
+        )
+
+    except MpesaTransactionStatusCheckNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Transaction status request matching callback was not found.",
+        ) from exc
+
+    except MpesaTransactionStatusCallbackMismatchError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except MpesaTransactionStatusCallbackConflictError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
