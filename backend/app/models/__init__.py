@@ -9,6 +9,7 @@ from app.models.subscription import Subscription
 from app.models.organization_usage import OrganizationUsage
 from app.models.organization_storage import OrganizationStorage
 from app.models.payment import Payment
+from app.models.mpesa_transaction_status_check import MpesaTransactionStatusCheck
 
 __all__ = [
     "Organization",
@@ -21,5 +22,6 @@ __all__ = [
     "Subscription",
     "OrganizationUsage",
     "OrganizationStorage",
-    "payment",
+    "Payment",
+    "MpesaTransactionStatusCheck",
 ]
