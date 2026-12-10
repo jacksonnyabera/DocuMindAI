@@ -9,6 +9,7 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    Integer,
     String,
     UniqueConstraint,
     func,
@@ -145,6 +146,27 @@ class Payment(Base):
 
     failure_reason: Mapped[str | None] = mapped_column(
         String(500),
+        nullable=True,
+    )
+
+    # M-Pesa callback result details
+    provider_result_code: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    provider_result_description: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
+
+    provider_receipt_number: Mapped[str | None] = mapped_column(
+        String(30),
+        nullable=True,
+    )
+
+    callback_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
         nullable=True,
     )
 

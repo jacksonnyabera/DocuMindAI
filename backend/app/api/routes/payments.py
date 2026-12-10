@@ -30,6 +30,13 @@ from app.services.payment_service import (
     PaymentIdempotencyConflictError,
     PaymentPlanUnavailableError,
 )
+from app.schemas.mpesa_callback import MpesaCallbackRequest
+from app.services.mpesa_callback_service import (
+    MpesaCallbackConflictError,
+    MpesaCallbackMismatchError,
+    MpesaCallbackPaymentNotFoundError,
+    process_mpesa_callback,
+)
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
@@ -184,3 +191,39 @@ def initiate_payment(
 
         if oauth_client is not None:
             oauth_client.close()
+
+@router.post("/mpesa/callback")
+def mpesa_callback(
+    payload: MpesaCallbackRequest,
+    db: Session = Depends(get_db),
+):
+    callback = payload.body.stk_callback
+
+    try:
+        process_mpesa_callback(db, callback)
+
+    except MpesaCallbackPaymentNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment matching callback was not found.",
+        ) from exc
+
+    except MpesaCallbackMismatchError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    except MpesaCallbackConflictError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "ResultCode": 0,
+        "ResultDesc": "Accepted",
+    }

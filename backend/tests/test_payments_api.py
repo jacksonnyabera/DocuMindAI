@@ -407,4 +407,155 @@ def test_unauthenticated_user_cannot_initiate_payment():
 
     assert response.status_code == 401
 
+def create_callback_payment(db):
+    payment = Payment(
+        organization_id=db.query(Organization).first().id,
+        plan_id=db.query(SubscriptionPlan).first().id,
+        status="pending",
+        provider="mpesa",
+        billing_interval="monthly",
+        currency="KES",
+        amount=150000,
+        idempotency_key=f"callback-{uuid.uuid4().hex}",
+        checkout_request_id="callback-checkout-123",
+        merchant_request_id="callback-merchant-123",
+    )
+    db.add(payment)
+    db.commit()
+    return payment
+
+
+def callback_payload(
+    amount=1500,
+    receipt="ABC123XYZ",
+    result_code=0,
+    result_description="The service request is processed successfully.",
+):
+    callback = {
+        "MerchantRequestID": "callback-merchant-123",
+        "CheckoutRequestID": "callback-checkout-123",
+        "ResultCode": result_code,
+        "ResultDesc": result_description,
+    }
+
+    if result_code == 0:
+        callback["CallbackMetadata"] = {
+            "Item": [
+                {"Name": "Amount", "Value": amount},
+                {"Name": "MpesaReceiptNumber", "Value": receipt},
+            ]
+        }
+
+    return {"Body": {"stkCallback": callback}}
+
+
+def test_public_callback_records_success_without_authentication(
+    payment_api_context,
+):
+    context = payment_api_context
+    payment = create_callback_payment(context["db"])
+
+    response = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(),
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ResultCode": 0,
+        "ResultDesc": "Accepted",
+    }
+
+    context["db"].refresh(payment)
+
+    assert payment.provider_result_code == 0
+    assert payment.provider_receipt_number == "ABC123XYZ"
+    assert payment.callback_received_at is not None
+    assert payment.status == "pending"
+    assert payment.subscription_id is None
+
+
+def test_public_callback_accepts_duplicate_callback(
+    payment_api_context,
+):
+    context = payment_api_context
+    payment = create_callback_payment(context["db"])
+
+    first = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(),
+    )
+    context["db"].refresh(payment)
+    original_timestamp = payment.callback_received_at
+
+    second = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(),
+    )
+
+    context["db"].refresh(payment)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert payment.callback_received_at == original_timestamp
+
+
+def test_public_callback_rejects_unknown_checkout_request(
+    payment_api_context,
+):
+    context = payment_api_context
+
+    payload = callback_payload()
+    payload["Body"]["stkCallback"]["CheckoutRequestID"] = "unknown-checkout"
+
+    response = context["client"].post(
+        "/payments/mpesa/callback",
+        json=payload,
+    )
+
+    assert response.status_code == 404
+
+
+def test_public_callback_rejects_amount_mismatch(
+    payment_api_context,
+):
+    context = payment_api_context
+    payment = create_callback_payment(context["db"])
+
+    response = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(amount=1499),
+    )
+
+    context["db"].refresh(payment)
+
+    assert response.status_code == 400
+    assert payment.provider_result_code is None
+    assert payment.status == "pending"
+
+
+def test_public_callback_rejects_conflicting_callback(
+    payment_api_context,
+):
+    context = payment_api_context
+    payment = create_callback_payment(context["db"])
+
+    first = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(),
+    )
+
+    conflicting = context["client"].post(
+        "/payments/mpesa/callback",
+        json=callback_payload(
+            receipt="DIFFERENT123",
+        ),
+    )
+
+    context["db"].refresh(payment)
+
+    assert first.status_code == 200
+    assert conflicting.status_code == 409
+    assert payment.provider_receipt_number == "ABC123XYZ"
+    assert payment.status == "pending"
 
