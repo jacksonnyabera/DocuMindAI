@@ -65,3 +65,62 @@ class MpesaCallbackRequest(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     body: MpesaCallbackBody = Field(alias="Body")
+
+class MpesaTransactionStatusResultParameter(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    key: str = Field(alias="Key", min_length=1, max_length=100)
+    value: Any = Field(default=None, alias="Value")
+
+
+class MpesaTransactionStatusResultParameters(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    items: list[MpesaTransactionStatusResultParameter] = Field(
+        default_factory=list,
+        alias="ResultParameter",
+    )
+
+    def values_for(self, key: str) -> list[Any]:
+        return [
+            item.value
+            for item in self.items
+            if item.key == key
+        ]
+
+
+class MpesaTransactionStatusResult(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    result_type: int = Field(alias="ResultType")
+    result_code: int = Field(alias="ResultCode")
+    result_description: str = Field(
+        alias="ResultDesc",
+        min_length=1,
+        max_length=1024,
+    )
+    originator_conversation_id: str = Field(
+        alias="OriginatorConversationID",
+        min_length=1,
+        max_length=100,
+    )
+    conversation_id: str = Field(
+        alias="ConversationID",
+        min_length=1,
+        max_length=100,
+    )
+    transaction_id: str = Field(
+        alias="TransactionID",
+        min_length=1,
+        max_length=30,
+    )
+    result_parameters: MpesaTransactionStatusResultParameters | None = Field(
+        default=None,
+        alias="ResultParameters",
+    )
+
+
+class MpesaTransactionStatusCallbackRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    result: MpesaTransactionStatusResult = Field(alias="Result")
