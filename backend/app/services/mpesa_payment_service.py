@@ -97,7 +97,7 @@ def initiate_mpesa_payment(
     try:
         result = stk_client.initiate_stk_push(
             phone_number=phone_number,
-            amount=payment.amount,
+            amount=payment.amount // 100,
             account_reference=f"DM{payment.id.hex[:10].upper()}",
             transaction_description="Subscription",
         )

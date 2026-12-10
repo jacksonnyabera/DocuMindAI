@@ -20,7 +20,7 @@ def payment():
         id=uuid4(),
         organization_id=uuid4(),
         plan_id=uuid4(),
-        amount=1500,
+        amount=150000,
         checkout_request_id=None,
         merchant_request_id=None,
         failure_reason=None,
@@ -86,7 +86,7 @@ def test_successful_initiation_persists_provider_ids(
 
     stk_client.initiate_stk_push.assert_called_once_with(
         phone_number="0712345678",
-        amount=1500,
+        amount=150000 // 100,
         account_reference=f"DM{payment.id.hex[:10].upper()}",
         transaction_description="Subscription",
     )

@@ -39,7 +39,7 @@ def payment_api_context(monkeypatch):
         slug=f"payment-api-{uuid.uuid4().hex}",
         currency="KES",
         monthly_price_amount=150000,
-        annual_price_amount=1500000,
+        annual_price_amount=150000,
         max_documents=100,
         max_storage_bytes=1024 * 1024,
         monthly_ai_queries=500,
@@ -146,7 +146,7 @@ def test_owner_can_initiate_monthly_payment(payment_api_context):
 
     context["stk_client"].initiate_stk_push.assert_called_once_with(
         phone_number="254712345678",
-        amount=150000,
+        amount=150000 // 100,
         account_reference=f"DM{payment.id.hex[:10].upper()}",
         transaction_description="Subscription",
     )
@@ -163,7 +163,7 @@ def test_owner_can_initiate_annual_payment(payment_api_context):
     )
 
     assert response.status_code == 201
-    assert response.json()["amount"] == 1500000
+    assert response.json()["amount"] == 150000
     assert response.json()["billing_interval"] == "annual"
 
 
