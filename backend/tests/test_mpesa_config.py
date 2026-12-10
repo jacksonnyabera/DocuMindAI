@@ -1,4 +1,3 @@
-
 import pytest
 from pydantic import SecretStr, ValidationError
 
@@ -66,6 +65,14 @@ def test_enabled_mpesa_accepts_valid_configuration():
         mpesa_shortcode="174379",
         mpesa_passkey="sandbox-passkey",
         mpesa_callback_url="https://example.com/api/payments/mpesa/callback",
+        mpesa_initiator_name="test-initiator",
+        mpesa_security_credential="test-encrypted-credential",
+        mpesa_transaction_status_result_url=(
+            "https://example.com/api/payments/mpesa/transaction-status/result"
+        ),
+        mpesa_transaction_status_timeout_url=(
+            "https://example.com/api/payments/mpesa/transaction-status/timeout"
+        ),
     )
 
     assert settings.mpesa_enabled is True

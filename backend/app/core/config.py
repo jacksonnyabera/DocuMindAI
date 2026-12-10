@@ -37,6 +37,13 @@ class Settings(BaseSettings):
     mpesa_shortcode: str = ""
     mpesa_passkey: SecretStr = SecretStr("")
     mpesa_callback_url: str = ""
+
+    # M-Pesa Transaction Status configuration
+    mpesa_initiator_name: str = ""
+    mpesa_security_credential: SecretStr = SecretStr("")
+    mpesa_transaction_status_result_url: str = ""
+    mpesa_transaction_status_timeout_url: str = ""
+
     mpesa_timeout_seconds: float = Field(default=15.0, gt=0, le=60)
 
     @model_validator(mode="after")
@@ -63,6 +70,16 @@ class Settings(BaseSettings):
                 "MPESA_SHORTCODE": self.mpesa_shortcode,
                 "MPESA_PASSKEY": self.mpesa_passkey.get_secret_value(),
                 "MPESA_CALLBACK_URL": self.mpesa_callback_url,
+                "MPESA_INITIATOR_NAME": self.mpesa_initiator_name,
+                "MPESA_SECURITY_CREDENTIAL": (
+                    self.mpesa_security_credential.get_secret_value()
+                ),
+                "MPESA_TRANSACTION_STATUS_RESULT_URL": (
+                    self.mpesa_transaction_status_result_url
+                ),
+                "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
+                    self.mpesa_transaction_status_timeout_url
+                ),
             }
 
             missing = [
@@ -77,12 +94,23 @@ class Settings(BaseSettings):
                     f"is missing: {', '.join(missing)}."
                 )
 
-            callback = urlsplit(self.mpesa_callback_url)
+            callback_urls = {
+                "MPESA_CALLBACK_URL": self.mpesa_callback_url,
+                "MPESA_TRANSACTION_STATUS_RESULT_URL": (
+                    self.mpesa_transaction_status_result_url
+                ),
+                "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
+                    self.mpesa_transaction_status_timeout_url
+                ),
+            }
 
-            if callback.scheme != "https" or not callback.hostname:
-                raise ValueError(
-                    "MPESA_CALLBACK_URL must be a valid HTTPS URL."
-                )
+            for name, url in callback_urls.items():
+                parsed = urlsplit(url)
+
+                if parsed.scheme != "https" or not parsed.hostname:
+                    raise ValueError(
+                        f"{name} must be a valid HTTPS URL."
+                    )
 
         storage_path = Path(self.storage_dir)
 
