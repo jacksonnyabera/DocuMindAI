@@ -52,11 +52,11 @@ def test_transaction_status_check_has_payment_foreign_key():
     )
 
 
-def test_transaction_status_check_defaults_to_pending():
+def test_transaction_status_check_defaults_to_requesting():
     column = MpesaTransactionStatusCheck.__table__.columns["status"]
 
-    assert column.default.arg == "pending"
-    assert str(column.server_default.arg) == "'pending'"
+    assert column.default.arg == "requesting"
+    assert str(column.server_default.arg) == "'requesting'"
 
 
 def test_transaction_status_check_uses_uuid_primary_key():
@@ -64,3 +64,4 @@ def test_transaction_status_check_uses_uuid_primary_key():
 
     assert column.primary_key is True
     assert column.default is not None
+

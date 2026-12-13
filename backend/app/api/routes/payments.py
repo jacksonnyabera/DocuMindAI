@@ -1,3 +1,5 @@
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,9 +13,14 @@ from app.schemas.payment import (
     PaymentInitiationRequest,
     PaymentInitiationResponse,
 )
+from app.schemas.mpesa_callback import (
+    MpesaCallbackRequest,
+    MpesaTransactionStatusCallbackRequest,
+)
 from app.services.mpesa_oauth import (
     MpesaOAuthClient,
     MpesaOAuthConfigurationError,
+    MpesaOAuthError,
 )
 from app.services.mpesa_payment_service import (
     MpesaPaymentAlreadyInProgressError,
@@ -24,15 +31,22 @@ from app.services.mpesa_stk import (
     MpesaSTKClient,
     MpesaSTKConfigurationError,
 )
+from app.services.mpesa_transaction_status import (
+    MpesaTransactionStatusClient,
+    MpesaTransactionStatusConfigurationError,
+    MpesaTransactionStatusError,
+)
+from app.services.mpesa_transaction_status_service import (
+    MpesaTransactionStatusAlreadyPendingError,
+    MpesaTransactionStatusPaymentNotEligibleError,
+    MpesaTransactionStatusPaymentNotFoundError,
+    request_mpesa_transaction_status,
+)
 from app.services.payment_service import (
     PaymentAuthorizationError,
     PaymentConfigurationError,
     PaymentIdempotencyConflictError,
     PaymentPlanUnavailableError,
-)
-from app.schemas.mpesa_callback import (
-    MpesaCallbackRequest,
-    MpesaTransactionStatusCallbackRequest,
 )
 from app.services.mpesa_callback_service import (
     MpesaCallbackConflictError,
@@ -88,6 +102,21 @@ def _create_stk_client() -> tuple[MpesaOAuthClient, MpesaSTKClient]:
         raise
 
     return oauth_client, stk_client
+
+
+def _create_transaction_status_client(
+) -> tuple[MpesaOAuthClient, MpesaTransactionStatusClient]:
+    oauth_client = MpesaOAuthClient()
+
+    try:
+        transaction_status_client = MpesaTransactionStatusClient(
+            oauth_client=oauth_client,
+        )
+    except Exception:
+        oauth_client.close()
+        raise
+
+    return oauth_client, transaction_status_client
 
 
 @router.post(
@@ -200,6 +229,98 @@ def initiate_payment(
 
         if oauth_client is not None:
             oauth_client.close()
+
+
+@router.post("/{payment_id}/mpesa/transaction-status")
+def request_payment_transaction_status(
+    payment_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Request independent Daraja verification for an organization's payment."""
+
+    if not settings.mpesa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="M-Pesa payments are currently unavailable.",
+        )
+
+    # Enforce tenant ownership before invoking the provider.
+    payment = db.scalar(
+        select(Payment).where(
+            Payment.id == payment_id,
+            Payment.organization_id == current_user.organization_id,
+        )
+    )
+
+    if payment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment was not found.",
+        )
+
+    oauth_client = None
+    transaction_status_client = None
+
+    try:
+        oauth_client, transaction_status_client = (
+            _create_transaction_status_client()
+        )
+
+        status_check = request_mpesa_transaction_status(
+            db,
+            payment_id,
+            transaction_status_client,
+        )
+
+        return {
+            "id": status_check.id,
+            "payment_id": status_check.payment_id,
+            "transaction_id": status_check.transaction_id,
+            "status": status_check.status,
+            "created_at": status_check.created_at,
+        }
+
+    except MpesaTransactionStatusPaymentNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment was not found.",
+        ) from exc
+
+    except MpesaTransactionStatusPaymentNotEligibleError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except MpesaTransactionStatusAlreadyPendingError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    except (
+        MpesaOAuthError,
+        MpesaTransactionStatusError,
+        MpesaOAuthConfigurationError,
+        MpesaTransactionStatusConfigurationError,
+    ) as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="M-Pesa transaction verification is temporarily unavailable.",
+        ) from exc
+
+    finally:
+        if transaction_status_client is not None:
+            transaction_status_client.close()
+
+        if oauth_client is not None:
+            oauth_client.close()
+
 
 @router.post("/mpesa/callback")
 def mpesa_callback(

@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = "gemini-3.5-flash"
 
-    # M-Pesa Daraja configuration
+    # M-Pesa STK Push configuration
     mpesa_enabled: bool = False
     mpesa_environment: Literal["sandbox", "production"] = "sandbox"
     mpesa_consumer_key: SecretStr = SecretStr("")
@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     mpesa_callback_url: str = ""
 
     # M-Pesa Transaction Status configuration
+    mpesa_transaction_status_enabled: bool = False
     mpesa_initiator_name: str = ""
     mpesa_security_credential: SecretStr = SecretStr("")
     mpesa_transaction_status_result_url: str = ""
@@ -59,6 +60,12 @@ class Settings(BaseSettings):
                     "at least 32 characters."
                 )
 
+        if self.mpesa_transaction_status_enabled and not self.mpesa_enabled:
+            raise ValueError(
+                "MPESA_TRANSACTION_STATUS_ENABLED requires "
+                "MPESA_ENABLED=true."
+            )
+
         if self.mpesa_enabled:
             required_values = {
                 "MPESA_CONSUMER_KEY": (
@@ -70,16 +77,6 @@ class Settings(BaseSettings):
                 "MPESA_SHORTCODE": self.mpesa_shortcode,
                 "MPESA_PASSKEY": self.mpesa_passkey.get_secret_value(),
                 "MPESA_CALLBACK_URL": self.mpesa_callback_url,
-                "MPESA_INITIATOR_NAME": self.mpesa_initiator_name,
-                "MPESA_SECURITY_CREDENTIAL": (
-                    self.mpesa_security_credential.get_secret_value()
-                ),
-                "MPESA_TRANSACTION_STATUS_RESULT_URL": (
-                    self.mpesa_transaction_status_result_url
-                ),
-                "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
-                    self.mpesa_transaction_status_timeout_url
-                ),
             }
 
             missing = [
@@ -90,19 +87,48 @@ class Settings(BaseSettings):
 
             if missing:
                 raise ValueError(
-                    "M-Pesa is enabled but required configuration "
+                    "M-Pesa STK Push is enabled but required configuration "
                     f"is missing: {', '.join(missing)}."
                 )
 
             callback_urls = {
                 "MPESA_CALLBACK_URL": self.mpesa_callback_url,
-                "MPESA_TRANSACTION_STATUS_RESULT_URL": (
-                    self.mpesa_transaction_status_result_url
-                ),
-                "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
-                    self.mpesa_transaction_status_timeout_url
-                ),
             }
+
+            if self.mpesa_transaction_status_enabled:
+                transaction_status_values = {
+                    "MPESA_INITIATOR_NAME": self.mpesa_initiator_name,
+                    "MPESA_SECURITY_CREDENTIAL": (
+                        self.mpesa_security_credential.get_secret_value()
+                    ),
+                    "MPESA_TRANSACTION_STATUS_RESULT_URL": (
+                        self.mpesa_transaction_status_result_url
+                    ),
+                    "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
+                        self.mpesa_transaction_status_timeout_url
+                    ),
+                }
+
+                missing.extend(
+                    name
+                    for name, value in transaction_status_values.items()
+                    if not value.strip()
+                )
+
+                if missing:
+                    raise ValueError(
+                        "M-Pesa configuration is incomplete: "
+                        f"{', '.join(missing)}."
+                    )
+
+                callback_urls.update({
+                    "MPESA_TRANSACTION_STATUS_RESULT_URL": (
+                        self.mpesa_transaction_status_result_url
+                    ),
+                    "MPESA_TRANSACTION_STATUS_TIMEOUT_URL": (
+                        self.mpesa_transaction_status_timeout_url
+                    ),
+                })
 
             for name, url in callback_urls.items():
                 parsed = urlsplit(url)
@@ -111,6 +137,11 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"{name} must be a valid HTTPS URL."
                     )
+
+        elif self.mpesa_transaction_status_enabled:
+            raise ValueError(
+                "Transaction Status requires M-Pesa STK Push to be enabled."
+            )
 
         storage_path = Path(self.storage_dir)
 

@@ -3,8 +3,23 @@ from pydantic import SecretStr, ValidationError
 
 from app.core.config import Settings
 
+def test_mpesa_configuration_defaults(monkeypatch):
+    for name in (
+        "MPESA_ENABLED",
+        "MPESA_ENVIRONMENT",
+        "MPESA_CONSUMER_KEY",
+        "MPESA_CONSUMER_SECRET",
+        "MPESA_SHORTCODE",
+        "MPESA_PASSKEY",
+        "MPESA_CALLBACK_URL",
+        "MPESA_TRANSACTION_STATUS_ENABLED",
+        "MPESA_INITIATOR_NAME",
+        "MPESA_SECURITY_CREDENTIAL",
+        "MPESA_TRANSACTION_STATUS_RESULT_URL",
+        "MPESA_TRANSACTION_STATUS_TIMEOUT_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
-def test_mpesa_configuration_defaults():
     settings = Settings(_env_file=None)
 
     assert settings.mpesa_enabled is False

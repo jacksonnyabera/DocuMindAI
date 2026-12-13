@@ -33,8 +33,15 @@ class MpesaTransactionStatusCheck(Base):
             name="uq_mpesa_status_conversation",
         ),
         CheckConstraint(
-            "status IN ('pending', 'succeeded', 'failed', 'rejected', 'timed_out')",
+            "status IN ('requesting', 'pending', 'succeeded', "
+            "'failed', 'rejected', 'timed_out')",
             name="ck_mpesa_status_check_status_valid",
+        ),
+        Index(
+            "uq_mpesa_status_check_active_payment",
+            "payment_id",
+            unique=True,
+            postgresql_where=text("status IN ('requesting', 'pending')"),
         ),
         Index(
             "ix_mpesa_status_check_payment_created",
@@ -63,21 +70,21 @@ class MpesaTransactionStatusCheck(Base):
         nullable=False,
     )
 
-    originator_conversation_id: Mapped[str] = mapped_column(
+    originator_conversation_id: Mapped[str | None] = mapped_column(
         String(100),
-        nullable=False,
+        nullable=True,
     )
 
-    conversation_id: Mapped[str] = mapped_column(
+    conversation_id: Mapped[str | None] = mapped_column(
         String(100),
-        nullable=False,
+        nullable=True,
     )
 
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
-        default="pending",
-        server_default=text("'pending'"),
+        default="requesting",
+        server_default=text("'requesting'"),
     )
 
     result_code: Mapped[int | None] = mapped_column(

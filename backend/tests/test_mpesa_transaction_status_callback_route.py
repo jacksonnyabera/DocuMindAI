@@ -321,3 +321,68 @@ def test_identical_duplicate_callback_is_acknowledged(
     assert first.status_code == 200
     assert second.status_code == 200
     assert context["status_check"].callback_received_at == original_timestamp
+
+def test_transaction_status_request_requires_authentication(
+    payment_api_context,
+):
+    context = payment_api_context
+
+    app.dependency_overrides.pop(get_current_user, None)
+
+    response = context["client"].post(
+        f"/payments/{uuid.uuid4()}/mpesa/transaction-status",
+    )
+
+    assert response.status_code == 401
+
+def test_transaction_status_request_cannot_access_another_organizations_payment(
+    payment_api_context,
+):
+    context = payment_api_context
+    db = context["db"]
+
+    other_organization = Organization(
+        name="Another Organization"
+    )
+    db.add(other_organization)
+    db.flush()
+
+    other_plan = SubscriptionPlan(
+        name="Another Plan",
+        slug=f"another-plan-{uuid.uuid4().hex}",
+        currency="KES",
+        monthly_price_amount=150000,
+        annual_price_amount=150000,
+        max_documents=100,
+        max_storage_bytes=1024 * 1024,
+        monthly_ai_queries=500,
+        monthly_pages_processed=2000,
+        is_active=True,
+    )
+    db.add(other_plan)
+    db.flush()
+
+    payment = Payment(
+        organization_id=other_organization.id,
+        plan_id=other_plan.id,
+        status="pending",
+        provider="mpesa",
+        billing_interval="monthly",
+        currency="KES",
+        amount=150000,
+        idempotency_key=f"other-org-{uuid.uuid4().hex}",
+        checkout_request_id=f"checkout-{uuid.uuid4().hex}",
+        merchant_request_id=f"merchant-{uuid.uuid4().hex}",
+        provider_result_code=0,
+        provider_result_description="STK payment successful.",
+        provider_receipt_number="OTHER123",
+        callback_received_at=datetime.now(timezone.utc),
+    )
+    db.add(payment)
+    db.commit()
+
+    response = context["client"].post(
+        f"/payments/{payment.id}/mpesa/transaction-status",
+    )
+
+    assert response.status_code == 404

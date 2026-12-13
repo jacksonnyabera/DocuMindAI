@@ -1,6 +1,7 @@
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.mpesa_transaction_status_check import (
@@ -31,7 +32,7 @@ class MpesaTransactionStatusPaymentNotEligibleError(
 class MpesaTransactionStatusAlreadyPendingError(
     MpesaTransactionStatusServiceError
 ):
-    """A transaction status request is already awaiting its callback."""
+    """An active transaction status request already exists."""
 
 
 def request_mpesa_transaction_status(
@@ -39,10 +40,11 @@ def request_mpesa_transaction_status(
     payment_id: UUID,
     client: MpesaTransactionStatusClient,
 ) -> MpesaTransactionStatusCheck:
-    """Request independent verification and persist Daraja's acknowledgement.
+    """Reserve, submit, and persist an independent Daraja status request.
 
-    An accepted request is not proof of payment. The resulting callback
-    must be independently validated before any payment reconciliation.
+    A reservation is committed before the network call. If the network
+    outcome is uncertain, the reservation remains active to prevent
+    accidental duplicate requests.
     """
 
     payment = db.scalar(
@@ -67,41 +69,69 @@ def request_mpesa_transaction_status(
             "before independent verification."
         )
 
-    existing_check = db.scalar(
-        select(MpesaTransactionStatusCheck).where(
-            MpesaTransactionStatusCheck.payment_id == payment.id,
-            MpesaTransactionStatusCheck.status == "pending",
-        )
+    reservation = MpesaTransactionStatusCheck(
+        payment_id=payment.id,
+        transaction_id=payment.provider_receipt_number,
+        status="requesting",
     )
 
-    if existing_check is not None:
-        raise MpesaTransactionStatusAlreadyPendingError(
-            "A transaction status request is already awaiting its callback."
+    # The database's partial unique index is the concurrency safeguard.
+    try:
+        db.add(reservation)
+        db.commit()
+        db.refresh(reservation)
+    except IntegrityError as exc:
+        db.rollback()
+
+        existing = db.scalar(
+            select(MpesaTransactionStatusCheck).where(
+                MpesaTransactionStatusCheck.payment_id == payment.id,
+                MpesaTransactionStatusCheck.status.in_(
+                    ("requesting", "pending")
+                ),
+            )
         )
 
+        if existing is not None:
+            raise MpesaTransactionStatusAlreadyPendingError(
+                "A transaction status request is already active."
+            ) from exc
+
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    # Do not delete or release the reservation on an uncertain network
+    # failure. Daraja may have accepted the request despite a timeout.
     result = client.query_transaction_status(
         transaction_id=payment.provider_receipt_number,
     )
 
     if not result.is_accepted:
+        reservation.status = "rejected"
+        try:
+            db.commit()
+            db.refresh(reservation)
+        except Exception:
+            db.rollback()
+            raise
+
         raise MpesaTransactionStatusServiceError(
             "Daraja did not accept the transaction status request."
         )
 
-    status_check = MpesaTransactionStatusCheck(
-        payment_id=payment.id,
-        transaction_id=payment.provider_receipt_number,
-        originator_conversation_id=result.originator_conversation_id,
-        conversation_id=result.conversation_id,
-        status="pending",
+    reservation.originator_conversation_id = (
+        result.originator_conversation_id
     )
+    reservation.conversation_id = result.conversation_id
+    reservation.status = "pending"
 
     try:
-        db.add(status_check)
         db.commit()
-        db.refresh(status_check)
+        db.refresh(reservation)
     except Exception:
         db.rollback()
         raise
 
-    return status_check
+    return reservation
