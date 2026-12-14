@@ -5,6 +5,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models.invoice import Invoice
 from app.models.organization import Organization
 from app.models.payment import Payment
 from app.models.subscription import Subscription
@@ -41,7 +42,7 @@ def _add_billing_interval(
     start: datetime,
     interval: str,
 ) -> datetime:
-    """Add one calendar month or year without using fixed-day estimates."""
+    """Add one calendar month or year without fixed-day estimates."""
 
     months = {
         "monthly": 1,
@@ -69,6 +70,48 @@ def _add_billing_interval(
     )
 
 
+def _create_invoice(
+    db: Session,
+    *,
+    payment: Payment,
+    plan: SubscriptionPlan,
+    subscription: Subscription,
+) -> Invoice:
+    """Create one immutable invoice for a reconciled payment."""
+
+    existing_invoice = db.scalar(
+        select(Invoice).where(
+            Invoice.payment_id == payment.id
+        )
+    )
+
+    if existing_invoice is not None:
+        return existing_invoice
+
+    if not payment.provider_receipt_number:
+        raise MpesaPaymentReconciliationConflictError(
+            "Completed payment has no M-Pesa receipt number."
+        )
+
+    invoice = Invoice(
+        organization_id=payment.organization_id,
+        payment_id=payment.id,
+        invoice_number=f"INV-{payment.id.hex.upper()}",
+        plan_name=plan.name,
+        billing_interval=payment.billing_interval,
+        currency=payment.currency,
+        amount=payment.amount,
+        billing_period_start=subscription.current_period_start,
+        billing_period_end=subscription.current_period_end,
+        payment_reference=payment.provider_receipt_number,
+    )
+
+    db.add(invoice)
+    db.flush()
+
+    return invoice
+
+
 def reconcile_verified_mpesa_payment(
     db: Session,
     payment_id: UUID,
@@ -80,7 +123,9 @@ def reconcile_verified_mpesa_payment(
     Existing subscriptions remain active until their period ends.
     A paid subscription is scheduled to begin at that boundary.
 
-    Payment completion and subscription creation share one transaction.
+    Payment completion, subscription creation, and invoice creation
+    share one database transaction.
+
     Repeated calls are idempotent.
     """
 
@@ -214,10 +259,8 @@ def reconcile_verified_mpesa_payment(
             )
 
             if current_end > now:
-                # Preserve the remaining time on the existing plan.
                 start_at = current_end
             else:
-                # The old period has already ended.
                 current_subscription.status = "expired"
                 current_subscription.ended_at = current_end
                 db.flush()
@@ -251,6 +294,13 @@ def reconcile_verified_mpesa_payment(
         payment.subscription_id = subscription.id
         payment.provider_reference = (
             payment.provider_receipt_number
+        )
+
+        _create_invoice(
+            db,
+            payment=payment,
+            plan=plan,
+            subscription=subscription,
         )
 
         db.commit()

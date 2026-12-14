@@ -32,3 +32,43 @@ class PaymentInitiationResponse(BaseModel):
     created_at: datetime
     checkout_request_id: str | None = None
     merchant_request_id: str | None = None
+
+
+class PaymentHistoryItem(BaseModel):
+    id: UUID
+    plan_id: UUID
+    status: str
+    provider: str
+    billing_interval: str
+    currency: str
+    amount: int
+    provider_reference: str | None = None
+    created_at: datetime
+
+
+class PaymentHistoryResponse(BaseModel):
+    items: list[PaymentHistoryItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class PaymentDetailResponse(PaymentHistoryItem):
+    subscription_id: UUID | None = None
+    failure_reason: str | None = None
+    updated_at: datetime
+
+
+class InvoiceResponse(BaseModel):
+    id: UUID
+    payment_id: UUID
+    invoice_number: str
+    plan_name: str
+    billing_interval: str
+    currency: str
+    amount: int
+    billing_period_start: datetime
+    billing_period_end: datetime
+    payment_reference: str
+    issued_at: datetime
+

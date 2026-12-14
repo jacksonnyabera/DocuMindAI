@@ -14,7 +14,8 @@ from app.models.payment import Payment
 from app.models.subscription_plan import SubscriptionPlan
 from app.models.user import User
 from app.services.mpesa_stk import MpesaSTKResult
-
+from datetime import datetime, timedelta, timezone
+from app.models.invoice import Invoice
 
 @pytest.fixture
 def payment_api_context(monkeypatch):
@@ -559,3 +560,221 @@ def test_public_callback_rejects_conflicting_callback(
     assert payment.provider_receipt_number == "ABC123XYZ"
     assert payment.status == "pending"
 
+def create_history_payment(context, *, status="pending", key=None):
+    db = context["db"]
+
+    payment = Payment(
+        organization_id=context["organization"].id,
+        plan_id=context["plan"].id,
+        status=status,
+        provider="mpesa",
+        billing_interval="monthly",
+        currency="KES",
+        amount=150000,
+        idempotency_key=key or f"history-{uuid.uuid4().hex}",
+        provider_reference="ABC123XYZ" if status == "completed" else None,
+    )
+    db.add(payment)
+    db.commit()
+    db.refresh(payment)
+    return payment
+
+
+def test_owner_can_view_payment_history(payment_api_context):
+    context = payment_api_context
+    first = create_history_payment(context, key="history-first")
+    second = create_history_payment(context, key="history-second")
+
+    response = context["client"].get("/payments/history")
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["total"] == 2
+    assert data["limit"] == 20
+    assert data["offset"] == 0
+    assert {item["id"] for item in data["items"]} == {
+        str(first.id),
+        str(second.id),
+    }
+
+
+def test_payment_history_supports_pagination(payment_api_context):
+    context = payment_api_context
+
+    for index in range(3):
+        create_history_payment(context, key=f"page-{index}")
+
+    response = context["client"].get(
+        "/payments/history?limit=2&offset=1"
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["total"] == 3
+    assert data["limit"] == 2
+    assert data["offset"] == 1
+    assert len(data["items"]) == 2
+
+
+def test_payment_history_rejects_member(payment_api_context):
+    context = payment_api_context
+    context["user"].role = "member"
+    context["db"].commit()
+
+    response = context["client"].get("/payments/history")
+
+    assert response.status_code == 403
+
+
+def test_owner_can_view_payment_details(payment_api_context):
+    context = payment_api_context
+    payment = create_history_payment(context, status="completed")
+
+    response = context["client"].get(f"/payments/{payment.id}")
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["id"] == str(payment.id)
+    assert data["status"] == "completed"
+    assert data["provider"] == "mpesa"
+    assert data["subscription_id"] is None
+
+
+def test_payment_details_hide_other_organizations(payment_api_context):
+    context = payment_api_context
+    payment = create_history_payment(context)
+
+    other_organization = Organization(name="Another Organization")
+    context["db"].add(other_organization)
+    context["db"].flush()
+
+    other_payment = Payment(
+        organization_id=other_organization.id,
+        plan_id=context["plan"].id,
+        status="pending",
+        provider="mpesa",
+        billing_interval="monthly",
+        currency="KES",
+        amount=150000,
+        idempotency_key=f"other-{uuid.uuid4().hex}",
+    )
+    context["db"].add(other_payment)
+    context["db"].commit()
+
+    response = context["client"].get(
+        f"/payments/{other_payment.id}"
+    )
+
+    assert response.status_code == 404
+
+
+def test_owner_can_retrieve_invoice(payment_api_context):
+    context = payment_api_context
+    db = context["db"]
+
+    payment = create_history_payment(context, status="completed")
+    period_start = datetime.now(timezone.utc)
+    period_end = period_start + timedelta(days=30)
+
+    invoice = Invoice(
+        organization_id=context["organization"].id,
+        payment_id=payment.id,
+        invoice_number=f"INV-{uuid.uuid4().hex[:12].upper()}",
+        plan_name=context["plan"].name,
+        billing_interval="monthly",
+        currency="KES",
+        amount=payment.amount,
+        billing_period_start=period_start,
+        billing_period_end=period_end,
+        payment_reference="ABC123XYZ",
+    )
+    db.add(invoice)
+    db.commit()
+    db.refresh(invoice)
+
+    response = context["client"].get(
+        f"/payments/{payment.id}/invoice"
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+
+    assert data["id"] == str(invoice.id)
+    assert data["payment_id"] == str(payment.id)
+    assert data["invoice_number"] == invoice.invoice_number
+    assert data["amount"] == 150000
+    assert data["currency"] == "KES"
+
+
+def test_pending_payment_cannot_retrieve_invoice(payment_api_context):
+    context = payment_api_context
+    payment = create_history_payment(context, status="pending")
+
+    response = context["client"].get(
+        f"/payments/{payment.id}/invoice"
+    )
+
+    assert response.status_code == 409
+
+
+def test_completed_payment_without_invoice_returns_404(payment_api_context):
+    context = payment_api_context
+    payment = create_history_payment(context, status="completed")
+
+    response = context["client"].get(
+        f"/payments/{payment.id}/invoice"
+    )
+
+    assert response.status_code == 404
+
+
+def test_invoice_access_rejects_member(payment_api_context):
+    context = payment_api_context
+    payment = create_history_payment(context, status="completed")
+
+    context["user"].role = "member"
+    context["db"].commit()
+
+    response = context["client"].get(
+        f"/payments/{payment.id}/invoice"
+    )
+
+    assert response.status_code == 403
+
+def test_owner_cannot_retrieve_another_organizations_invoice(
+    payment_api_context,
+):
+    context = payment_api_context
+    db = context["db"]
+
+    payment, invoice = create_completed_payment_with_invoice(context)
+
+    other_org = Organization(
+        name="Other Organization",
+        slug="other-organization",
+    )
+    db.add(other_org)
+    db.flush()
+
+    other_owner = User(
+        email="other-owner@example.com",
+        hashed_password="hashed-password",
+        role="owner",
+        organization_id=other_org.id,
+    )
+    db.add(other_owner)
+    db.commit()
+
+    # Authenticate as the owner of the other organization.
+    context["client"].headers.update(
+        {"Authorization": f"Bearer {create_access_token(other_owner)}"}
+    )
+
+    response = context["client"].get(
+        f"/payments/{payment.id}/invoice"
+    )
+
+    assert response.status_code == 404

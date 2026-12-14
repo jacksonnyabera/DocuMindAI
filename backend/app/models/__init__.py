@@ -13,6 +13,8 @@ from app.models.mpesa_transaction_status_check import MpesaTransactionStatusChec
 from app.models.mpesa_transaction_status_callback_inbox import (
     MpesaTransactionStatusCallbackInbox,
 )
+from app.models.invoice import Invoice
+from app.models.email_verification import EmailVerification
 
 __all__ = [
     "Organization",
@@ -28,4 +30,6 @@ __all__ = [
     "Payment",
     "MpesaTransactionStatusCheck",
     "MpesaTransactionStatusCallbackInbox",
+    "Invoice",
+    "EmailVerification"
 ]

@@ -1,4 +1,3 @@
-
 import uuid
 from datetime import datetime
 
@@ -89,4 +88,8 @@ class User(Base):
     organization = relationship(
         "Organization",
         back_populates="users",
+    )
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )

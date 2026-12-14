@@ -1,3 +1,4 @@
+
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -29,6 +30,28 @@ class Settings(BaseSettings):
     gemini_api_key: SecretStr = SecretStr("")
     gemini_model: str = "gemini-3.5-flash"
 
+    # Email / Gmail SMTP configuration
+    email_enabled: bool = False
+    email_smtp_host: str = "smtp.gmail.com"
+    email_smtp_port: int = Field(default=587, gt=0, le=65535)
+    email_smtp_username: str = ""
+    email_smtp_password: SecretStr = SecretStr("")
+    email_from: str = ""
+    email_from_name: str = "DocuMind AI"
+    email_smtp_timeout: float = Field(default=15.0, gt=0, le=60)
+    email_use_starttls: bool = True
+
+    # Email verification security
+    email_verification_code_expire_minutes: int = Field(
+        default=10, gt=0, le=60
+    )
+    email_verification_resend_cooldown_seconds: int = Field(
+        default=60, gt=0, le=3600
+    )
+    email_verification_max_attempts: int = Field(
+        default=5, gt=0, le=20
+    )
+
     # M-Pesa STK Push configuration
     mpesa_enabled: bool = False
     mpesa_environment: Literal["sandbox", "production"] = "sandbox"
@@ -49,7 +72,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_production_security(self):
-        """Validate production security and enabled payment configuration."""
+        """Validate security and enabled integrations."""
 
         if self.environment.strip().lower() == "production":
             secret = self.secret_key.get_secret_value()
@@ -60,6 +83,40 @@ class Settings(BaseSettings):
                     "at least 32 characters."
                 )
 
+        # Email configuration
+        if self.email_enabled:
+            email_values = {
+                "EMAIL_SMTP_USERNAME": self.email_smtp_username,
+                "EMAIL_SMTP_PASSWORD": (
+                    self.email_smtp_password.get_secret_value()
+                ),
+                "EMAIL_FROM": self.email_from,
+            }
+
+            missing_email_values = [
+                name
+                for name, value in email_values.items()
+                if not value.strip()
+            ]
+
+            if missing_email_values:
+                raise ValueError(
+                    "Email delivery is enabled but required configuration "
+                    f"is missing: {', '.join(missing_email_values)}."
+                )
+
+            if "@" not in self.email_from:
+                raise ValueError(
+                    "EMAIL_FROM must be a valid email address."
+                )
+
+            if self.email_use_starttls and self.email_smtp_port == 465:
+                raise ValueError(
+                    "STARTTLS should not be used with SMTP port 465. "
+                    "Use port 587."
+                )
+
+        # M-Pesa configuration
         if self.mpesa_transaction_status_enabled and not self.mpesa_enabled:
             raise ValueError(
                 "MPESA_TRANSACTION_STATUS_ENABLED requires "

@@ -1,7 +1,7 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Header, HTTPException, status, Query
+from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user
@@ -65,6 +65,12 @@ from app.services.mpesa_transaction_status_callback_inbox_service import (
 )
 from app.services.mpesa_payment_reconciliation import (
     reconcile_verified_mpesa_payment,
+)
+from app.models.invoice import Invoice
+from app.schemas.payment import (
+    PaymentDetailResponse,
+    PaymentHistoryResponse,
+    InvoiceResponse,
 )
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
@@ -422,4 +428,148 @@ def mpesa_transaction_status_callback(
     return {
         "ResultCode": 0,
         "ResultDesc": "Accepted",
+    }
+
+
+def _require_billing_owner(current_user: User) -> None:
+    if current_user.role != "owner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only organization owners can access billing records.",
+        )
+
+
+@router.get(
+    "/history",
+    response_model=PaymentHistoryResponse,
+)
+def get_payment_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_billing_owner(current_user)
+
+    base_query = select(Payment).where(
+        Payment.organization_id == current_user.organization_id
+    )
+
+    total = db.scalar(
+        select(func.count()).select_from(
+            base_query.subquery()
+        )
+    ) or 0
+
+    payments = db.scalars(
+        base_query
+        .order_by(Payment.created_at.desc(), Payment.id.desc())
+        .limit(limit)
+        .offset(offset)
+    ).all()
+
+    return {
+        "items": [
+            {
+                "id": payment.id,
+                "plan_id": payment.plan_id,
+                "status": payment.status,
+                "provider": payment.provider,
+                "billing_interval": payment.billing_interval,
+                "currency": payment.currency,
+                "amount": payment.amount,
+                "provider_reference": payment.provider_reference,
+                "created_at": payment.created_at,
+            }
+            for payment in payments
+        ],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.get(
+    "/{payment_id}/invoice",
+    response_model=InvoiceResponse,
+)
+def get_payment_invoice(
+    payment_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_billing_owner(current_user)
+
+    payment = db.scalar(
+        select(Payment).where(
+            Payment.id == payment_id,
+            Payment.organization_id == current_user.organization_id,
+        )
+    )
+
+    if payment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment was not found.",
+        )
+
+    if payment.status != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An invoice is only available for completed payments.",
+        )
+
+    invoice = db.scalar(
+        select(Invoice).where(
+            Invoice.payment_id == payment.id,
+            Invoice.organization_id == current_user.organization_id,
+        )
+    )
+
+    if invoice is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invoice was not found.",
+        )
+
+    return invoice
+
+
+@router.get(
+    "/{payment_id}",
+    response_model=PaymentDetailResponse,
+)
+def get_payment_details(
+    payment_id: UUID,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_billing_owner(current_user)
+
+    payment = db.scalar(
+        select(Payment).where(
+            Payment.id == payment_id,
+            Payment.organization_id == current_user.organization_id,
+        )
+    )
+
+    if payment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Payment was not found.",
+        )
+
+    return {
+        "id": payment.id,
+        "plan_id": payment.plan_id,
+        "status": payment.status,
+        "provider": payment.provider,
+        "billing_interval": payment.billing_interval,
+        "currency": payment.currency,
+        "amount": payment.amount,
+        "provider_reference": payment.provider_reference,
+        "created_at": payment.created_at,
+        "subscription_id": payment.subscription_id,
+        "failure_reason": payment.failure_reason,
+        "updated_at": payment.updated_at,
     }
