@@ -60,6 +60,9 @@ from app.services.mpesa_transaction_status_callback_service import (
     MpesaTransactionStatusCheckNotFoundError,
     process_mpesa_transaction_status_callback,
 )
+from app.services.mpesa_transaction_status_callback_inbox_service import (
+    persist_mpesa_transaction_status_callback,
+)
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
@@ -364,18 +367,33 @@ def mpesa_transaction_status_callback(
     payload: MpesaTransactionStatusCallbackRequest,
     db: Session = Depends(get_db),
 ):
+    # Persist the raw callback before attempting business processing.
+    # This protects callbacks that arrive before conversation IDs are saved.
+    try:
+        persist_mpesa_transaction_status_callback(
+            db,
+            payload.result,
+        )
+    except Exception:
+        # Do not acknowledge a callback that was not durably stored.
+        db.rollback()
+        raise
+
     try:
         process_mpesa_transaction_status_callback(
             db,
             payload.result,
         )
 
-    except MpesaTransactionStatusCheckNotFoundError as exc:
+    except MpesaTransactionStatusCheckNotFoundError:
+        # The callback is safely stored. It can be retried internally once
+        # the matching transaction-status request has been persisted.
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Transaction status request matching callback was not found.",
-        ) from exc
+
+        return {
+            "ResultCode": 0,
+            "ResultDesc": "Accepted",
+        }
 
     except MpesaTransactionStatusCallbackMismatchError as exc:
         db.rollback()

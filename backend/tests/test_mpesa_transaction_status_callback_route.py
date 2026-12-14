@@ -15,6 +15,13 @@ from app.models.subscription_plan import SubscriptionPlan
 from app.models.user import User
 from app.services.mpesa_stk import MpesaSTKResult
 from app.models.mpesa_transaction_status_check import MpesaTransactionStatusCheck
+from app.models.mpesa_transaction_status_callback_inbox import (
+    MpesaTransactionStatusCallbackInbox,
+)
+from app.services.mpesa_transaction_status_callback_inbox_service import (
+    process_received_mpesa_transaction_status_callbacks,
+)
+from app.schemas.mpesa_callback import MpesaTransactionStatusResult
 
 @pytest.fixture
 def payment_api_context(monkeypatch):
@@ -212,7 +219,7 @@ def test_valid_transaction_status_callback_is_acknowledged(
     assert context["payment"].subscription_id is None
 
 
-def test_unknown_conversation_ids_return_404(
+def test_unknown_conversation_ids_are_persisted_and_acknowledged(
     transaction_status_context,
 ):
     context = transaction_status_context
@@ -224,7 +231,22 @@ def test_unknown_conversation_ids_return_404(
         ),
     )
 
-    assert response.status_code == 404
+    assert response.status_code == 200
+    assert response.json() == {
+        "ResultCode": 0,
+        "ResultDesc": "Accepted",
+    }
+
+    inbox_record = context["db"].query(
+        MpesaTransactionStatusCallbackInbox
+    ).one()
+
+    assert inbox_record.originator_conversation_id == "unknown-originator"
+    assert inbox_record.conversation_id == "conversation-status-123"
+    assert inbox_record.transaction_id == "ABC123XYZ"
+    assert inbox_record.status == "received"
+
+    context["db"].refresh(context["status_check"])
     assert context["status_check"].status == "pending"
     assert context["payment"].status == "pending"
 
@@ -386,3 +408,114 @@ def test_transaction_status_request_cannot_access_another_organizations_payment(
     )
 
     assert response.status_code == 404
+
+def test_recovery_processes_matching_received_callback(
+    transaction_status_context,
+):
+    context = transaction_status_context
+    callback = MpesaTransactionStatusResult.model_validate(
+        transaction_status_payload()["Result"]
+    )
+
+    inbox_record = MpesaTransactionStatusCallbackInbox(
+        originator_conversation_id=callback.originator_conversation_id,
+        conversation_id=callback.conversation_id,
+        transaction_id=callback.transaction_id,
+        payload_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+        payload=callback.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=False,
+        ),
+        status="received",
+    )
+    context["db"].add(inbox_record)
+    context["db"].commit()
+
+    processed = process_received_mpesa_transaction_status_callbacks(
+        context["db"]
+    )
+
+    context["db"].refresh(inbox_record)
+    context["db"].refresh(context["status_check"])
+
+    assert processed == 1
+    assert inbox_record.status == "processed"
+    assert inbox_record.processed_at is not None
+    assert inbox_record.processing_error is None
+    assert context["status_check"].status == "succeeded"
+
+
+def test_recovery_keeps_unmatched_callback_received(
+    transaction_status_context,
+):
+    context = transaction_status_context
+    callback = MpesaTransactionStatusResult.model_validate(
+        transaction_status_payload(
+            originator_id="not-yet-available",
+        )["Result"]
+    )
+
+    inbox_record = MpesaTransactionStatusCallbackInbox(
+        originator_conversation_id=callback.originator_conversation_id,
+        conversation_id=callback.conversation_id,
+        transaction_id=callback.transaction_id,
+        payload_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+        payload=callback.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=False,
+        ),
+        status="received",
+    )
+    context["db"].add(inbox_record)
+    context["db"].commit()
+
+    processed = process_received_mpesa_transaction_status_callbacks(
+        context["db"]
+    )
+
+    context["db"].refresh(inbox_record)
+
+    assert processed == 0
+    assert inbox_record.status == "received"
+    assert inbox_record.processed_at is None
+
+
+def test_recovery_rejects_permanently_mismatched_callback(
+    transaction_status_context,
+):
+    context = transaction_status_context
+    callback = MpesaTransactionStatusResult.model_validate(
+        transaction_status_payload(
+            transaction_id="WRONG123",
+        )["Result"]
+    )
+
+    inbox_record = MpesaTransactionStatusCallbackInbox(
+        originator_conversation_id=callback.originator_conversation_id,
+        conversation_id=callback.conversation_id,
+        transaction_id=callback.transaction_id,
+        payload_hash=uuid.uuid4().hex + uuid.uuid4().hex,
+        payload=callback.model_dump(
+            mode="json",
+            by_alias=True,
+            exclude_none=False,
+        ),
+        status="received",
+    )
+    context["db"].add(inbox_record)
+    context["db"].commit()
+
+    processed = process_received_mpesa_transaction_status_callbacks(
+        context["db"]
+    )
+
+    context["db"].refresh(inbox_record)
+    context["db"].refresh(context["status_check"])
+
+    assert processed == 0
+    assert inbox_record.status == "rejected"
+    assert inbox_record.processing_error
+    assert inbox_record.processed_at is not None
+    assert context["status_check"].status == "pending"

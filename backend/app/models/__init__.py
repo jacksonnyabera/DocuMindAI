@@ -10,6 +10,9 @@ from app.models.organization_usage import OrganizationUsage
 from app.models.organization_storage import OrganizationStorage
 from app.models.payment import Payment
 from app.models.mpesa_transaction_status_check import MpesaTransactionStatusCheck
+from app.models.mpesa_transaction_status_callback_inbox import (
+    MpesaTransactionStatusCallbackInbox,
+)
 
 __all__ = [
     "Organization",
@@ -24,4 +27,5 @@ __all__ = [
     "OrganizationStorage",
     "Payment",
     "MpesaTransactionStatusCheck",
+    "MpesaTransactionStatusCallbackInbox",
 ]
