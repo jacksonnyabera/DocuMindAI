@@ -37,6 +37,14 @@ class Subscription(Base):
                 "AND ended_at IS NULL"
             ),
         ),
+        Index(
+            "uq_subscriptions_one_scheduled_per_org",
+            "organization_id",
+            unique=True,
+            postgresql_where=text(
+                "status = 'scheduled' AND ended_at IS NULL"
+            ),
+        ),
        CheckConstraint(
            "price_amount >= 0",
            name="ck_subscriptions_price_nonnegative",
@@ -46,7 +54,7 @@ class Subscription(Base):
             name="ck_subscriptions_billing_interval_valid",
         ),
         CheckConstraint(
-            "status IN ('trialing', 'active', 'past_due', 'cancelled', 'expired')",
+            "status IN ('trialing', 'active', 'past_due', 'scheduled','cancelled', 'expired')",
             name="ck_subscriptions_status_valid",
         ),
         CheckConstraint(

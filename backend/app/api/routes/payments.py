@@ -63,6 +63,9 @@ from app.services.mpesa_transaction_status_callback_service import (
 from app.services.mpesa_transaction_status_callback_inbox_service import (
     persist_mpesa_transaction_status_callback,
 )
+from app.services.mpesa_payment_reconciliation import (
+    reconcile_verified_mpesa_payment,
+)
 
 router = APIRouter(prefix="/payments", tags=["Payments"])
 
@@ -380,10 +383,17 @@ def mpesa_transaction_status_callback(
         raise
 
     try:
-        process_mpesa_transaction_status_callback(
+        status_check = process_mpesa_transaction_status_callback(
             db,
             payload.result,
         )
+    
+
+        if status_check.status == "succeeded":
+            reconcile_verified_mpesa_payment(
+                db,
+                status_check.payment_id,
+            )
 
     except MpesaTransactionStatusCheckNotFoundError:
         # The callback is safely stored. It can be retried internally once

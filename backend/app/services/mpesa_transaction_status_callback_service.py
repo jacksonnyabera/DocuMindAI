@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -7,9 +8,7 @@ from app.models.mpesa_transaction_status_check import (
     MpesaTransactionStatusCheck,
 )
 from app.models.payment import Payment
-from app.schemas.mpesa_callback import (
-    MpesaTransactionStatusResult,
-)
+from app.schemas.mpesa_callback import MpesaTransactionStatusResult
 
 
 class MpesaTransactionStatusCallbackError(Exception):
@@ -124,7 +123,8 @@ def process_mpesa_transaction_status_callback(
 ) -> MpesaTransactionStatusCheck:
     """Validate and persist independent Daraja transaction-status evidence.
 
-    This function does not complete payments or activate subscriptions.
+    This function records verification evidence only. Payment completion and
+    subscription reconciliation are handled by the reconciliation service.
     """
 
     status_check = db.scalar(
@@ -143,7 +143,6 @@ def process_mpesa_transaction_status_callback(
             "No transaction status request matches these conversation IDs."
         )
 
-    # Explicitly verify both IDs instead of relying only on the query.
     if (
         status_check.originator_conversation_id
         != callback.originator_conversation_id
@@ -169,9 +168,10 @@ def process_mpesa_transaction_status_callback(
             "The payment associated with this status request no longer exists."
         )
 
+    # Validate the original STK evidence independently of the payment's
+    # current lifecycle status. Reconciliation may already have completed it.
     if (
         payment.provider != "mpesa"
-        or payment.status != "pending"
         or payment.provider_result_code != 0
         or payment.callback_received_at is None
         or payment.provider_receipt_number != callback.transaction_id
@@ -194,6 +194,9 @@ def process_mpesa_transaction_status_callback(
 
         new_status = "succeeded"
 
+    # Check for a duplicate BEFORE checking whether the payment is pending.
+    # A successful reconciliation changes the payment to completed, but
+    # that must not make a legitimate callback replay look invalid.
     if status_check.callback_received_at is not None:
         is_duplicate = (
             status_check.result_code == callback.result_code
@@ -209,10 +212,29 @@ def process_mpesa_transaction_status_callback(
         )
 
         if is_duplicate:
+            if (
+                payment.status == "completed"
+                and payment.subscription_id is None
+            ):
+                raise MpesaTransactionStatusCallbackMismatchError(
+                    "Completed payment is missing its subscription."
+                )
+
+            if payment.status not in {"pending", "completed"}:
+                raise MpesaTransactionStatusCallbackMismatchError(
+                    "Payment is not eligible for callback verification."
+                )
+
             return status_check
 
         raise MpesaTransactionStatusCallbackConflictError(
             "A different Transaction Status callback was already recorded."
+        )
+
+    # A new callback must only verify a payment that is still pending.
+    if payment.status != "pending":
+        raise MpesaTransactionStatusCallbackMismatchError(
+            "Payment is not pending transaction verification."
         )
 
     if (

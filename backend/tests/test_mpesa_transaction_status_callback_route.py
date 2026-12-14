@@ -215,8 +215,8 @@ def test_valid_transaction_status_callback_is_acknowledged(
     assert context["status_check"].returned_receipt_number == "ABC123XYZ"
     assert context["status_check"].returned_amount_kes == 1500
 
-    assert context["payment"].status == "pending"
-    assert context["payment"].subscription_id is None
+    assert context["payment"].status == "completed"
+    assert context["payment"].subscription_id is not None
 
 
 def test_unknown_conversation_ids_are_persisted_and_acknowledged(
@@ -292,7 +292,8 @@ def test_conflicting_duplicate_callback_returns_409(
     context["db"].refresh(context["status_check"])
 
     assert context["status_check"].status == "succeeded"
-    assert context["payment"].status == "pending"
+    assert context["payment"].status == "completed"
+    assert context["payment"].subscription_id is not None
 
 
 def test_nonzero_provider_result_is_acknowledged_and_recorded(

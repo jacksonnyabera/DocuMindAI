@@ -18,7 +18,12 @@ from app.services.mpesa_transaction_status_callback_service import (
     MpesaTransactionStatusCheckNotFoundError,
     process_mpesa_transaction_status_callback,
 )
-
+from app.services.mpesa_payment_reconciliation import (
+    reconcile_verified_mpesa_payment,
+)
+from app.models.mpesa_transaction_status_check import (
+    MpesaTransactionStatusCheck,
+)
 
 def persist_mpesa_transaction_status_callback(
     db: Session,
@@ -134,6 +139,21 @@ def process_received_mpesa_transaction_status_callbacks(
                 db,
                 callback,
             )
+
+            status_check = db.scalar(
+                select(MpesaTransactionStatusCheck).where(
+                    MpesaTransactionStatusCheck.originator_conversation_id
+                    == callback.originator_conversation_id,
+                    MpesaTransactionStatusCheck.conversation_id
+                    == callback.conversation_id,
+                )
+            )
+
+            if status_check is not None and status_check.status == "succeeded":
+                reconcile_verified_mpesa_payment(
+                    db,
+                    status_check.payment_id,
+                )
 
             # The callback service commits its own transaction.
             db.refresh(record)

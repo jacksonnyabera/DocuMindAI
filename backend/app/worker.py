@@ -21,6 +21,10 @@ from app.services.mpesa_transaction_status_callback_inbox_service import (
 )
 from app.services.subscription_lifecycle import expire_due_subscriptions
 from app.services.worker_registry import WorkerProcessHeartbeat
+from app.services.subscription_lifecycle import (
+    activate_due_scheduled_subscriptions,
+    expire_due_subscriptions,
+)
 
 logger = logging.getLogger("documind.worker")
 
@@ -31,20 +35,26 @@ MPESA_CALLBACK_RECOVERY_INTERVAL_SECONDS = 30
 
 
 def run_subscription_maintenance(session_factory) -> int:
-    """Expire subscriptions whose scheduled cancellation period has ended."""
+    """Expire cancelled subscriptions and activate scheduled plans."""
 
     with session_factory() as db:
         try:
             expired_count = expire_due_subscriptions(db)
+
+            activated_count = activate_due_scheduled_subscriptions(
+                db
+            )
+
             db.commit()
 
-            if expired_count:
+            if expired_count or activated_count:
                 logger.info(
-                    "Expired %s subscription(s) after scheduled cancellation.",
+                    "Subscription maintenance: expired=%s activated=%s",
                     expired_count,
+                    activated_count,
                 )
 
-            return expired_count
+            return expired_count + activated_count
 
         except Exception:
             db.rollback()
