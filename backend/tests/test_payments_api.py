@@ -16,7 +16,7 @@ from app.models.user import User
 from app.services.mpesa_stk import MpesaSTKResult
 from datetime import datetime, timedelta, timezone
 from app.models.invoice import Invoice
-from app.core.security import create_access_token
+from app.core.tokens import create_access_token
 
 @pytest.fixture
 def payment_api_context(monkeypatch):
@@ -797,12 +797,10 @@ def test_owner_cannot_retrieve_another_organizations_invoice(
     db.commit()
 
     # Authenticate as the owner of the other organization.
-    context["client"].headers.update(
-        {"Authorization": f"Bearer {create_access_token(other_owner)}"}
-    )
+    app.dependency_overrides[get_current_user] = lambda: other_owner
 
     response = context["client"].get(
         f"/payments/{payment.id}/invoice"
-    )
+    ) 
 
     assert response.status_code == 404
