@@ -16,6 +16,7 @@ from app.models.user import User
 from app.services.mpesa_stk import MpesaSTKResult
 from datetime import datetime, timedelta, timezone
 from app.models.invoice import Invoice
+from app.core.security import create_access_token
 
 @pytest.fixture
 def payment_api_context(monkeypatch):
@@ -579,6 +580,32 @@ def create_history_payment(context, *, status="pending", key=None):
     db.refresh(payment)
     return payment
 
+def create_completed_payment_with_invoice(context):
+    from datetime import datetime, timedelta, timezone
+    import uuid
+
+    payment = create_history_payment(context, status="completed")
+
+    now = datetime.now(timezone.utc)
+
+    invoice = Invoice(
+        organization_id=context["organization"].id,
+        payment_id=payment.id,
+        invoice_number=f"INV-{uuid.uuid4().hex[:12].upper()}",
+        plan_name=context["plan"].name,
+        billing_interval="monthly",
+        currency="KES",
+        amount=payment.amount,
+        billing_period_start=now,
+        billing_period_end=now + timedelta(days=30),
+        payment_reference="ABC123XYZ",
+    )
+
+    context["db"].add(invoice)
+    context["db"].commit()
+    context["db"].refresh(invoice)
+
+    return payment, invoice
 
 def test_owner_can_view_payment_history(payment_api_context):
     context = payment_api_context
@@ -754,14 +781,15 @@ def test_owner_cannot_retrieve_another_organizations_invoice(
 
     other_org = Organization(
         name="Other Organization",
-        slug="other-organization",
+       
     )
     db.add(other_org)
     db.flush()
 
     other_owner = User(
         email="other-owner@example.com",
-        hashed_password="hashed-password",
+        full_name="Other Organization Owner",
+        password_hash="test-password-hash",
         role="owner",
         organization_id=other_org.id,
     )
